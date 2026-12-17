@@ -10,21 +10,22 @@ class AnswersService {
   constructor(@Inject(Runtime) private readonly runtime: Runtime) {}
 
   async answer(request: AuthRequest, input: unknown) {
-    const { question, library, strategy = 'baseline' } = jsonObject(input);
+    const defaultStrategy = this.runtime.agentAvailable ? 'agent' : 'baseline';
+    const { question, library, strategy = defaultStrategy } = jsonObject(input);
     if (typeof question !== 'string' || !question.trim() || question.length > 500 ||
         (library !== undefined && typeof library !== 'string')) {
       throw new BadRequestException('问题应为 1 至 500 个字符');
     }
     if (strategy !== 'baseline' && strategy !== 'agent') throw new BadRequestException('问答模式无效');
-    const { store, answerer, planner, defaultMode } = this.runtime;
-    if (strategy === 'agent' && (!planner || !answerer)) throw new ServiceUnavailableException('Agent 问答未启用');
+    const { store, answerer, agentDecision, defaultMode } = this.runtime;
+    if (strategy === 'agent' && !agentDecision) throw new ServiceUnavailableException('Agent 问答未启用');
     const { username, requestSignal: signal } = request;
     const scope = typeof library === 'string' && library ? library : null;
     const loggedIn = () => store.user(sessionToken(request)) === username;
     const search = (query: string, searchSignal: AbortSignal) => this.runtime.search(username, query, scope, searchSignal);
     const authorize = ({ id }: Source) => Boolean(store.source(username, id));
-    const agent = strategy === 'agent' && planner && answerer ? await runAgent({
-      question, search, answer: answerer, assess: planner, signal,
+    const agent = strategy === 'agent' && agentDecision ? await runAgent({
+      question, search, decide: agentDecision, signal,
       authorize: (source) => loggedIn() && authorize(source),
       hasScope: () => loggedIn() && store.vectorScope(username, scope).length > 0,
     }) : undefined;
@@ -44,20 +45,20 @@ class AnswersService {
     };
     if (agent && sources.length !== result.sources.length) return missing();
     if (agent?.action === 'clarify') {
-      return respond('clarification_required', sources, '请补充你要查询的产品名称或版本号。', []);
+      return respond('clarification_required', sources, '请补充要查询的具体对象，例如假期类型、产品名称或版本号。', []);
     }
     if (agent?.action === 'insufficient') return missing(sources);
     if (agent?.action === 'unavailable') return fallback();
     if (!sources.length) return missing();
-    if (!answerer) return fallback();
 
     const evidence = asEvidence(sources);
     try {
-      const response = agent ? agent.answer : await answerer(question, evidence, signal);
+      const response = agent ? agent.answer : await answerer?.(question, evidence, signal);
       if (signal.aborted) throw new HttpException('请求已取消', 499);
       if (!loggedIn()) throw new UnauthorizedException('请先登录');
       if (!sources.every(authorize)) return missing();
-      if (!response?.citations.length) return missing(sources);
+      if (!response) return fallback();
+      if (!response.citations.length) return missing(sources);
       const citations = [...new Set(response.citations)].map((number) => {
         const index = evidence.findIndex(({ id }) => id === number);
         if (index < 0) throw new Error('Invalid citation');

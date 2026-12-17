@@ -41,7 +41,7 @@ python3 -m venv .venv
 .venv/bin/chroma run --host 127.0.0.1 --port 8000 --path .data/chroma
 ```
 
-在本机 `.env` 中设置 `LLM_PROVIDER=codex` 启用问答。设置 `AGENT_ENABLED=1` 后，可在问答页手动开启 Agent。Agent 最多改写并重检一次。模型服务只接收允许发送的资料，配置项见 [环境变量示例](.env.example)。
+在本机 `.env` 中设置 `LLM_PROVIDER=codex` 启用基础问答。设置 `AGENT_ENABLED=1` 并重启后端可启用 Agent。Agent 在资料支持时直接给出带引用的回答，宽泛问题按有据可查的范围回答。明确要求比较多个对象时，需要每个对象都有依据。缺少必要资料时，最多改写并重检一次。模型服务只接收允许发送的资料，配置项见 [环境变量示例](.env.example)。
 
 PDF 默认使用本机 `~/.local/bin/mineru-kit` 的 Standard 模型，可用 `MINERU_BIN` 指定路径。云端模式需要 `MINERU_PROVIDER=cloud`、`MINERU_TOKEN` 和 `unzip`，上传时须确认允许外部处理。已标记仅本机处理的 PDF 继续使用本机解析。
 

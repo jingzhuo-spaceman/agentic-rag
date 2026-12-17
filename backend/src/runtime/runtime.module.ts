@@ -2,7 +2,7 @@ import { Global, Inject, Injectable, Module, UnauthorizedException } from '@nest
 import type { CanActivate, DynamicModule, ExecutionContext, OnApplicationShutdown, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import type { Request } from 'express';
 import { resolve } from 'node:path';
-import { codexAgentPlan, codexAnswer } from '../integrations/models.ts';
+import { codexAgentDecision, codexAnswer } from '../integrations/models.ts';
 import { parseLocalMineru } from '../integrations/mineru-local.ts';
 import { KnowledgeStore } from '../database/knowledge-store.ts';
 import { createWorker } from '../documents/ingestion-worker.ts';
@@ -31,7 +31,7 @@ export type RuntimeOptions = {
   store?: KnowledgeStore;
   pdfMode?: 'cloud' | 'local';
   answerer?: typeof codexAnswer;
-  planner?: typeof codexAgentPlan;
+  agentDecision?: typeof codexAgentDecision;
   vectors?: VectorSearch;
   dataDir?: string;
   externalServices?: boolean;
@@ -43,7 +43,7 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
   readonly store: KnowledgeStore;
   readonly pdfMode: 'cloud' | 'local';
   readonly answerer?: typeof codexAnswer;
-  readonly planner?: typeof codexAgentPlan;
+  readonly agentDecision?: typeof codexAgentDecision;
   readonly vectors?: VectorSearch;
   readonly defaultMode: RetrievalMode;
   private readonly ownsStore: boolean;
@@ -62,7 +62,7 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
     const { OPENROUTER_API_KEY: apiKey, EMBEDDING_MODEL: model } = env;
     this.pdfMode = pdfMode;
     this.answerer = options.answerer ?? (provider === 'codex' ? codexAnswer : undefined);
-    this.planner = options.planner ?? (provider === 'codex' && env.AGENT_ENABLED === '1' ? codexAgentPlan : undefined);
+    this.agentDecision = options.agentDecision ?? (provider === 'codex' && env.AGENT_ENABLED === '1' ? codexAgentDecision : undefined);
     this.ownsStore = options.store === undefined;
     this.store = options.store ?? new KnowledgeStore(dataDir);
     try {
@@ -77,7 +77,7 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
     }
   }
 
-  get agentAvailable() { return Boolean(this.answerer && this.planner); }
+  get agentAvailable() { return Boolean(this.agentDecision); }
 
   search(username: string, query: string, library: string | null, signal: AbortSignal, mode = this.defaultMode) {
     return retrieve(this.store, { username, query, library, mode, signal }, this.vectors);

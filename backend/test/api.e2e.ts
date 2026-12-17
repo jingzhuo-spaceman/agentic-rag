@@ -179,6 +179,38 @@ test('a claimed job resumes after the store is reopened', async (t) => {
   assert.match(reopened.preview(version.id)[0].text, /recovered/);
 });
 
+test('answers default to the configured agent and allow an explicit baseline', async (t) => {
+  const { store } = fixture(t);
+  const app = await startApp(t, store, {
+    agentDecision: async () => ({ action: 'answer', answer: 'Checked the guide.', citations: ['1'] }),
+    answerer: async () => ({ answer: 'Baseline guide.', citations: ['1'] }),
+  });
+  const admin = await login(app, 'admin');
+  const uploaded = await upload(app, admin, '# Guide\nE102 requires a coolant check');
+  assert.equal(uploaded.status, 202);
+  const { id } = await uploaded.json();
+  assert.equal(await createWorker(store).tick(), true);
+  assert.equal((await request(app, admin, `/api/manage/versions/${id}/publish`, { method: 'POST' })).status, 204);
+
+  const answer = (body: unknown) => request(app, admin, '/api/answers', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const defaultResponse = await answer({ question: 'E102' });
+  assert.equal(defaultResponse.status, 200);
+  const agent = await defaultResponse.json();
+  assert.equal(agent.status, 'answered');
+  assert.equal(agent.answer, 'Checked the guide.');
+  assert.deepEqual(agent.agent, { action: 'answered', searches: 1, modelCalls: 1 });
+  assert.deepEqual(agent.citations, [{ number: '1', url: agent.sources[0].url }]);
+
+  const baselineResponse = await answer({ question: 'E102', strategy: 'baseline' });
+  assert.equal(baselineResponse.status, 200);
+  const baseline = await baselineResponse.json();
+  assert.equal(baseline.status, 'answered');
+  assert.equal(baseline.answer, 'Baseline guide.');
+  assert.equal(baseline.agent, undefined);
+});
+
 test('an answer in flight does not reveal withdrawn evidence', async (t) => {
   const { store } = fixture(t);
   let resolveAnswer!: (value: { answer: string; citations: string[] }) => void;

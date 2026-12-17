@@ -1,12 +1,12 @@
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
-import type { codexAgentPlan, codexAnswer } from '../integrations/models.ts';
+import type { codexAgentDecision, codexAnswer } from '../integrations/models.ts';
 import type { Source } from '../database/knowledge-store.ts';
 import type { retrieve } from '../retrieval/retrieve.ts';
 import { errorCodes } from '../retrieval/keywords.ts';
 
 type Retrieval = Awaited<ReturnType<typeof retrieve>>;
 type Answer = Awaited<ReturnType<typeof codexAnswer>>;
-type Route = 'assess' | 'search' | 'generate' | 'answered' | 'clarify' | 'insufficient' | 'unavailable';
+type Route = 'decide' | 'search' | 'answered' | 'clarify' | 'insufficient' | 'unavailable';
 const State = Annotation.Root({
   route: Annotation<Route>(),
   searches: Annotation<number>(),
@@ -24,8 +24,7 @@ export function asEvidence(sources: readonly Source[]) {
 export async function runAgent(options: {
   question: string;
   search: (query: string, signal: AbortSignal) => Promise<Retrieval>;
-  assess: typeof codexAgentPlan;
-  answer: typeof codexAnswer;
+  decide: typeof codexAgentDecision;
   authorize: (source: Source) => boolean;
   hasScope: () => boolean;
   signal: AbortSignal;
@@ -59,23 +58,27 @@ export async function runAgent(options: {
         if (previous[i]) merged.set(previous[i].id, previous[i]);
       }
       result = { ...next, sources: [...merged.values()].slice(0, 5) };
-      return { searches, route: 'assess' as const };
+      return { searches, route: 'decide' as const };
     })
-    .addNode('assess', async (state) => {
+    .addNode('decide', async (state) => {
       signal.throwIfAborted();
       if (!hasScope()) return { route: 'insufficient' as const };
       const sources = currentSources();
       modelCalls++;
-      const plan = await options.assess({ question, evidence: asEvidence(sources), canRewrite: state.searches === 1 }, signal);
-      if (plan.action === 'clarify') return { route: 'clarify' as const };
-      if (plan.action === 'answer' && sources.length) {
+      const decision = await options.decide({ question, evidence: asEvidence(sources), canRewrite: state.searches === 1 }, signal);
+      signal.throwIfAborted();
+      if (decision.action === 'clarify') return { route: 'clarify' as const };
+      if (decision.action === 'answer') {
         const evidenceVersions = new Set(sources.flatMap((s) => versions(`${s.title}\n${s.section}\n${s.text}`)));
-        if (questionVersions.length < 2 || questionVersions.every((version) => evidenceVersions.has(version))) {
-          return { route: 'generate' as const };
+        if (sources.length && sources.length === result?.sources.length &&
+            decision.citations.length && sources.every(authorize) &&
+            (questionVersions.length < 2 || questionVersions.every((version) => evidenceVersions.has(version)))) {
+          answer = { answer: decision.answer, citations: decision.citations };
+          return { route: 'answered' as const };
         }
       }
-      const candidate = plan.query.trim();
-      if (plan.action === 'rewrite' && state.searches === 1 && candidate.length > 0 && candidate.length <= 500 &&
+      const candidate = decision.action === 'rewrite' ? decision.query.trim() : '';
+      if (state.searches === 1 && candidate.length > 0 && candidate.length <= 500 &&
           candidate.normalize('NFKC').toLowerCase() !== question.trim().normalize('NFKC').toLowerCase() &&
           questionCodes.every((code) => errorCodes(candidate).includes(code)) &&
           questionVersions.every((version) => versions(candidate).includes(version))) {
@@ -84,21 +87,9 @@ export async function runAgent(options: {
       }
       return { route: 'insufficient' as const };
     })
-    .addNode('generate', async () => {
-      signal.throwIfAborted();
-      const sources = currentSources();
-      if (!sources.length || sources.length !== result?.sources.length) return { route: 'insufficient' as const };
-      modelCalls++;
-      answer = await options.answer(question, asEvidence(sources), signal);
-      return { route: answer.citations.length ? 'answered' as const : 'insufficient' as const };
-    })
     .addEdge(START, 'search')
-    .addConditionalEdges('search', (state) => state.route === 'assess' ? 'assess' : END, ['assess', END])
-    .addConditionalEdges('assess', (state) => {
-      if (state.route === 'search' || state.route === 'generate') return state.route;
-      return END;
-    }, ['search', 'generate', END])
-    .addEdge('generate', END)
+    .addConditionalEdges('search', (state) => state.route === 'decide' ? 'decide' : END, ['decide', END])
+    .addConditionalEdges('decide', (state) => state.route === 'search' ? 'search' : END, ['search', END])
     .compile();
 
   let action: Route;
