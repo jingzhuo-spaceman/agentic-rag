@@ -7,19 +7,21 @@ import { createApplication } from '../src/application.ts';
 import type { RuntimeOptions } from '../src/runtime/runtime.module.ts';
 import { KnowledgeStore } from '../src/database/knowledge-store.ts';
 import { createWorker } from '../src/documents/ingestion-worker.ts';
+import { testDatabase } from './postgres-test.ts';
 
 const password = 'test-password-123';
 
-function fixture(t: TestContext) {
+async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'rag-p1-test-'));
-  let store = new KnowledgeStore(dir);
-  store.createUser('admin', password, { general: 'admin', engineering: 'admin' });
-  store.createUser('reader', password, { general: 'reader' });
-  store.createUser('engineer', password, { general: 'reader', engineering: 'reader' });
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const database = await testDatabase(t);
+  let store = await KnowledgeStore.open(dir, database);
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
+  await store.createUser('admin', password, { general: 'admin', engineering: 'admin' });
+  await store.createUser('reader', password, { general: 'reader' });
+  await store.createUser('engineer', password, { general: 'reader', engineering: 'reader' });
   return {
     get store() { return store; },
-    reopen() { store.close(); store = new KnowledgeStore(dir); return store; },
+    async reopen() { await store.close(); store = await KnowledgeStore.open(dir, database); return store; },
   };
 }
 
@@ -67,7 +69,7 @@ async function search(app: App, cookie: string, query: string) {
 }
 
 test('upload deduplication, preview, publication, revocation and withdrawal', async (t) => {
-  const { store } = fixture(t);
+  const { store } = await fixture(t);
   const app = await startApp(t, store);
   const admin = await login(app, 'admin');
   const reader = await login(app, 'reader');
@@ -83,8 +85,8 @@ test('upload deduplication, preview, publication, revocation and withdrawal', as
     assert.equal(repeated.status, 200);
     assert.equal((await repeated.json()).id, v1.id);
   }
-  assert.equal(store.managed('admin')[0].versions.length, 1);
-  assert.equal(store.managed('admin')[0].versions[0].filename, '工程手册.md');
+  assert.equal((await store.managed('admin'))[0].versions.length, 1);
+  assert.equal((await store.managed('admin'))[0].versions[0].filename, '工程手册.md');
   assert.equal(await createWorker(store).tick(), true);
   const preview = await request(app, admin, `/api/manage/versions/${v1.id}/preview`);
   assert.equal(preview.status, 200);
@@ -120,13 +122,13 @@ test('upload deduplication, preview, publication, revocation and withdrawal', as
 
   const queued = await upload(app, admin, '# Guide\nE104 pending');
   const v3 = await queued.json();
-  const documentId = store.version(v3.id)!.documentId;
-  const claimed = store.claim();
+  const documentId = (await store.version(v3.id))!.documentId;
+  const claimed = await store.claim();
   assert.equal(claimed?.id, v3.id);
   assert.equal((await request(app, admin, `/api/manage/documents/${documentId}/withdraw`, { method: 'POST' })).status, 204);
-  store.ready(v3.id, [{ section: 'late', text: 'E104 pending' }]);
-  assert.equal(store.version(v3.id)?.state, 'failed');
-  assert.equal(store.claim(), undefined);
+  await store.ready(v3.id, [{ section: 'late', text: 'E104 pending' }]);
+  assert.equal((await store.version(v3.id))?.state, 'failed');
+  assert.equal(await store.claim(), undefined);
   assert.deepEqual(await search(app, admin, 'E103'), []);
   assert.equal((await request(app, admin, current[0].url)).status, 404);
   assert.equal((await request(app, admin, `/api/manage/versions/${v3.id}/publish`, { method: 'POST' })).status, 409);
@@ -135,7 +137,7 @@ test('upload deduplication, preview, publication, revocation and withdrawal', as
 });
 
 test('failed update and retry preserve the active version', async (t) => {
-  const { store } = fixture(t);
+  const { store } = await fixture(t);
   const app = await startApp(t, store);
   const admin = await login(app, 'admin');
   const engineer = await login(app, 'engineer');
@@ -152,35 +154,35 @@ test('failed update and retry preserve the active version', async (t) => {
     return { state: 'complete', markdown: '# Guide\nE103 repaired' };
   });
   await worker.tick();
-  assert.equal(store.version(v2.id)?.state, 'failed');
+  assert.equal((await store.version(v2.id))?.state, 'failed');
   assert.equal((await request(app, admin, `/api/manage/versions/${v2.id}/publish`, { method: 'POST' })).status, 409);
   assert.equal((await request(app, engineer, original.url)).status, 200);
   assert.equal((await search(app, engineer, 'E102')).length, 1);
   assert.equal((await request(app, admin, `/api/manage/versions/${v2.id}/retry`, { method: 'POST' })).status, 204);
   await worker.tick();
-  assert.equal(store.version(v2.id)?.state, 'ready');
-  assert.equal(store.version(v2.id)?.attempts, 2);
+  assert.equal((await store.version(v2.id))?.state, 'ready');
+  assert.equal((await store.version(v2.id))?.attempts, 2);
   assert.equal((await request(app, engineer, original.url)).status, 200);
   assert.deepEqual(await search(app, engineer, 'E103'), []);
 });
 
 test('a claimed job resumes after the store is reopened', async (t) => {
-  const state = fixture(t);
+  const state = await fixture(t);
   const app = await startApp(t, state.store);
   const admin = await login(app, 'admin');
   const version = await (await upload(app, admin, '# Guide\nE102 recovered')).json();
-  assert.equal(state.store.claim()?.id, version.id);
-  state.store.delay(version.id);
-  const reopened = state.reopen();
-  reopened.resumeJobs();
+  assert.equal((await state.store.claim())?.id, version.id);
+  await state.store.delay(version.id);
+  const reopened = await state.reopen();
+  await reopened.resumeJobs();
   assert.equal(await createWorker(reopened).tick(), true);
-  assert.equal(reopened.version(version.id)?.state, 'ready');
-  assert.equal(reopened.version(version.id)?.attempts, 1);
-  assert.match(reopened.preview(version.id)[0].text, /recovered/);
+  assert.equal((await reopened.version(version.id))?.state, 'ready');
+  assert.equal((await reopened.version(version.id))?.attempts, 1);
+  assert.match((await reopened.preview(version.id))[0].text, /recovered/);
 });
 
 test('an answer in flight does not reveal withdrawn evidence', async (t) => {
-  const { store } = fixture(t);
+  const { store } = await fixture(t);
   let resolveAnswer!: (value: { answer: string; citations: string[] }) => void;
   let started!: () => void;
   const entered = new Promise<void>((resolve) => { started = resolve; });
@@ -197,7 +199,7 @@ test('an answer in flight does not reveal withdrawn evidence', async (t) => {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question: 'E102' }),
   });
   await entered;
-  const documentId = store.version(version.id)!.documentId;
+  const documentId = (await store.version(version.id))!.documentId;
   assert.equal((await request(app, admin, `/api/manage/documents/${documentId}/withdraw`, { method: 'POST' })).status, 204);
   resolveAnswer({ answer: 'secret', citations: ['1'] });
   const answer = await (await pending).json();
@@ -207,21 +209,21 @@ test('an answer in flight does not reveal withdrawn evidence', async (t) => {
 });
 
 test('an error code limits keyword results to the matching version while finding sibling sections', async (t) => {
-  const { store } = fixture(t);
+  const { store } = await fixture(t);
   const app = await startApp(t, store);
   const admin = await login(app, 'admin');
   const engineer = await login(app, 'engineer');
   const body = '# Guide\n\n## E102\n恢复导入队列。\n\n## 恢复结果核对\n青柠查询应返回三条练习记录。';
   const { id } = await (await upload(app, admin, body)).json();
   await createWorker(store).tick();
-  store.publish(id);
+  await store.publish(id);
   const matching = await search(app, engineer, 'E102 恢复后青柠查询要有多少练习记录？');
   assert.match(matching[0].text, /三条/);
   assert.deepEqual(await search(app, engineer, 'E999 恢复后青柠查询要有多少练习记录？'), []);
 });
 
 test('invite registration consumes a current code and only grants general reader access', async (t) => {
-  const { store } = fixture(t);
+  const { store } = await fixture(t);
   const app = await startApp(t, store);
   const admin = await login(app, 'admin');
   const engineer = await login(app, 'engineer');
@@ -252,7 +254,7 @@ test('invite registration consumes a current code and only grants general reader
 });
 
 test('closing the HTTP request cancels in-progress generation', { timeout: 5000 }, async (t) => {
-  const { store } = fixture(t);
+  const { store } = await fixture(t);
   const started = Promise.withResolvers<void>();
   const cancelled = Promise.withResolvers<void>();
   const app = await startApp(t, store, { answerer: async (_question, _evidence, signal) => {
@@ -267,7 +269,7 @@ test('closing the HTTP request cancels in-progress generation', { timeout: 5000 
   const admin = await login(app, 'admin');
   const version = await (await upload(app, admin, '# Guide\nE102 original')).json();
   await createWorker(store).tick();
-  store.publish(version.id);
+  await store.publish(version.id);
   const controller = new AbortController();
   const response = request(app, admin, '/api/answers', {
     method: 'POST', headers: { 'content-type': 'application/json' },

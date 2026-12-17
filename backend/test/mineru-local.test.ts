@@ -37,10 +37,10 @@ test('local parser reports sanitized failures and rejects oversized output', asy
 test('worker selects the injected local parser before cloud', async () => {
   let ready = false;
   const store = {
-    claim: () => ({ id: 'id', format: 'pdf', batchId: null }),
+    claim: async () => ({ id: 'id', format: 'pdf', batchId: null }),
     filePath: () => '/tmp/input.pdf',
-    ready: (_id: string, sections: unknown[]) => { ready = sections.length > 0; },
-    fail: () => assert.fail('worker failed'),
+    ready: async (_id: string, sections: unknown[]) => { ready = sections.length > 0; },
+    fail: async () => assert.fail('worker failed'),
   } as unknown as KnowledgeStore;
   const worker = createWorker(store, 'token', async () => { throw new Error('cloud called'); }, async (path) => {
     assert.equal(path, '/tmp/input.pdf');

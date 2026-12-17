@@ -26,8 +26,8 @@ export async function runAgent(options: {
   search: (query: string, signal: AbortSignal) => Promise<Retrieval>;
   assess: typeof codexAgentPlan;
   answer: typeof codexAnswer;
-  authorize: (source: Source) => boolean;
-  hasScope: () => boolean;
+  authorize: (source: Source) => boolean | Promise<boolean>;
+  hasScope: () => boolean | Promise<boolean>;
   signal: AbortSignal;
   timeoutMs?: number;
 }) {
@@ -41,18 +41,23 @@ export async function runAgent(options: {
   const questionCodes = errorCodes(question);
   const questionVersions = versions(question);
 
-  function currentSources() {
-    return result?.sources.filter(authorize) ?? [];
+  async function authorizedSources(sources: Source[]) {
+    const allowed = await Promise.all(sources.map(authorize));
+    return sources.filter((_, index) => allowed[index]);
+  }
+
+  async function currentSources() {
+    return authorizedSources(result?.sources ?? []);
   }
 
   const graph = new StateGraph(State)
     .addNode('search', async () => {
       signal.throwIfAborted();
-      if (!hasScope()) return { route: 'insufficient' as const };
+      if (!await hasScope()) return { route: 'insufficient' as const };
       searches++;
       const next = await options.search(query, signal);
-      const previous = currentSources();
-      const candidates = next.sources.filter(authorize);
+      const previous = await currentSources();
+      const candidates = await authorizedSources(next.sources);
       const merged = new Map<string, Source>();
       for (let i = 0; i < Math.max(candidates.length, previous.length); i++) {
         if (candidates[i]) merged.set(candidates[i].id, candidates[i]);
@@ -63,8 +68,8 @@ export async function runAgent(options: {
     })
     .addNode('assess', async (state) => {
       signal.throwIfAborted();
-      if (!hasScope()) return { route: 'insufficient' as const };
-      const sources = currentSources();
+      if (!await hasScope()) return { route: 'insufficient' as const };
+      const sources = await currentSources();
       modelCalls++;
       const plan = await options.assess({ question, evidence: asEvidence(sources), canRewrite: state.searches === 1 }, signal);
       if (plan.action === 'clarify') return { route: 'clarify' as const };
@@ -86,7 +91,7 @@ export async function runAgent(options: {
     })
     .addNode('generate', async () => {
       signal.throwIfAborted();
-      const sources = currentSources();
+      const sources = await currentSources();
       if (!sources.length || sources.length !== result?.sources.length) return { route: 'insufficient' as const };
       modelCalls++;
       answer = await options.answer(question, asEvidence(sources), signal);

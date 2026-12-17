@@ -12,9 +12,10 @@
     "build": "npm run build:server && vite build frontend",
     "build:server": "tsc -p backend/tsconfig.json",
     "seed:demo": "node --env-file-if-exists=.env backend/scripts/seed-demo.ts",
+    "db:migrate:sqlite": "node --env-file-if-exists=.env backend/scripts/migrate-sqlite.ts",
     "diagnostics:retrieval": "node --env-file-if-exists=.env backend/tools/diagnostics/check-retrieval.ts",
     "diagnostics:serve": "node --env-file-if-exists=.env backend/tools/diagnostics/server.ts",
-    "test": "npm run build:server && node --test backend/test/*.test.ts backend/dist/test/api.e2e.js eval/*.test.mjs",
+    "test": "npm run build:server && node --env-file-if-exists=.env --test backend/test/*.test.ts backend/dist/test/api.e2e.js eval/*.test.mjs",
     "typecheck": "tsc -p frontend/tsconfig.json && tsc -p backend/tsconfig.test.json --noEmit"
   },
   "dependencies": {
@@ -31,6 +32,7 @@
     "express": "^5.3.0",
     "hono": "^4.12.0",
     "lucide-react": "^1.93.0",
+    "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "reflect-metadata": "^0.2.2",
@@ -41,6 +43,7 @@
     "@types/express": "^5.0.6",
     "@types/multer": "^2.3.0",
     "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "typescript": "^6.0.0",
