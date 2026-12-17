@@ -1,6 +1,5 @@
-import { mkdirSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { createPool, transaction } from '../../src/database/postgres.ts';
 import { ftsMatch, words } from '../../src/retrieval/keywords.ts';
 
 export type Source = { id: string; library: string; title: string; section: string; text: string };
@@ -22,49 +21,52 @@ export function sampleSources(): Source[] {
   });
 }
 
-export function openStore(dataDir: string) {
-  mkdirSync(dataDir, { recursive: true });
-  const db = new DatabaseSync(resolve(dataDir, 'p0.sqlite'));
-  db.exec(`
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS sources (
-      id TEXT PRIMARY KEY, library TEXT NOT NULL, title TEXT NOT NULL,
-      section TEXT NOT NULL, text TEXT NOT NULL
-    ) STRICT;
-    CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(id UNINDEXED, words);
-  `);
-  const insert = db.prepare('INSERT INTO sources VALUES (?, ?, ?, ?, ?)');
-  const index = db.prepare('INSERT INTO source_fts VALUES (?, ?)');
-  const search = db.prepare(`
-    SELECT s.* FROM source_fts JOIN sources s ON s.id = source_fts.id
-    WHERE source_fts MATCH ? AND s.library = ?
-    ORDER BY bm25(source_fts), s.id LIMIT 5
-  `);
-  const read = db.prepare('SELECT * FROM sources WHERE id = ? AND library = ?');
+export async function openStore(connectionString?: string, schema?: string) {
+  const pool = createPool(connectionString, schema);
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS diagnostic_sources (
+        id TEXT PRIMARY KEY, library TEXT NOT NULL, title TEXT NOT NULL,
+        section TEXT NOT NULL, text TEXT NOT NULL, search_vector TSVECTOR NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS diagnostic_sources_search_idx ON diagnostic_sources USING GIN (search_vector);
+    `);
+  } catch (error) {
+    await pool.end();
+    throw error;
+  }
   return {
-    replaceSample(sources: readonly Source[]) {
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        db.exec('DELETE FROM source_fts; DELETE FROM sources;');
+    async replaceSample(sources: readonly Source[]) {
+      await transaction(pool, async (db) => {
+        await db.query('DELETE FROM diagnostic_sources');
         for (const source of sources) {
-          insert.run(source.id, source.library, source.title, source.section, source.text);
-          index.run(source.id, words(`${source.section}\n${source.text}`).join(' '));
+          await db.query(`
+            INSERT INTO diagnostic_sources (id, library, title, section, text, search_vector)
+            VALUES ($1, $2, $3, $4, $5, to_tsvector('simple', $6))
+          `, [source.id, source.library, source.title, source.section, source.text,
+            words(`${source.section}\n${source.text}`).join(' ')]);
         }
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
     },
-    search(query: string, library: string): Source[] {
+    async search(query: string, library: string): Promise<Source[]> {
       const match = ftsMatch(query);
-      return match ? search.all(match, library) as Source[] : [];
+      if (!match) return [];
+      const result = await pool.query<Source>(`
+        SELECT id, library, title, section, text FROM diagnostic_sources
+        WHERE library = $2 AND search_vector @@ to_tsquery('simple', $1)
+        ORDER BY ts_rank(search_vector, to_tsquery('simple', $1)) DESC, id LIMIT 5
+      `, [match, library]);
+      return result.rows;
     },
-    read(id: string, library: string): Source | undefined {
-      return read.get(id, library) as Source | undefined;
+    async read(id: string, library: string): Promise<Source | undefined> {
+      const result = await pool.query<Source>(
+        'SELECT id, library, title, section, text FROM diagnostic_sources WHERE id = $1 AND library = $2',
+        [id, library],
+      );
+      return result.rows[0];
     },
     close() {
-      db.close();
+      return pool.end();
     },
   };
 }

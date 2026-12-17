@@ -34,12 +34,12 @@ export function createVectorIndex(
 
   async function syncBatch() {
     const index = await collection();
-    const batch = store.vectorBatch(index.id);
+    const batch = await store.vectorBatch(index.id);
     if (batch.length === 0) return;
     const embeddings = await documents(batch.map(({ title, section, text }) => `${title}\n${section}\n${text}`));
     const ids = batch.map(({ id }) => id);
     await index.upsert({ ids, metadatas: batch.map(({ library, version }) => ({ library, version })), embeddings });
-    store.markVectors(index.id, ids);
+    await store.markVectors(index.id, ids);
   }
 
   return {
@@ -52,7 +52,7 @@ export function createVectorIndex(
       if (!scope.length) return [];
       signal?.throwIfAborted();
       const index = await collection();
-      if (store.vectorsPending(index.id, scope)) throw new Error('Vector indexing is pending');
+      if (await store.vectorsPending(index.id, scope)) throw new Error('Vector indexing is pending');
       const [embedding] = await queries([question], signal);
       signal?.throwIfAborted();
       const where: Where = { $and: [

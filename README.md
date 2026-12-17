@@ -12,7 +12,7 @@
 
 ## 本机启动
 
-所有命令从项目根目录运行。需要 Node.js 24。
+所有命令从项目根目录运行。需要 Node.js 24 和 PostgreSQL。先创建应用数据库，在 `.env` 中设置 `DATABASE_URL`（格式见 [环境变量示例](.env.example)）。连接账号需要在目标 schema 中建表的权限；后端首次启动时会初始化表。
 
 ```sh
 npm ci
@@ -31,9 +31,11 @@ npm start
 
 管理员可邀请成员并发布、更新或下架文档。通过 `POST /api/manage/libraries/:library/access` 授权或撤销已有成员的读取权限，请求体为 `{"username":"engineer","enabled":false}`。现有会话在下一次请求时使用最新权限。
 
+从 SQLite 升级时，先停止旧后端，将 `DATA_DIR` 指向原数据目录、`DATABASE_URL` 指向空的 PostgreSQL 数据库，然后执行 `npm run db:migrate:sqlite`，再启动新后端。不要先运行 `seed:demo`。导入会保留账号、权限、会话、文档版本和向量索引进度，并重建关键词索引。旧 `p1.sqlite`、`originals/` 原件和 Chroma 数据不需要移动或修改。
+
 ## 模型与文档解析
 
-默认使用 SQLite FTS5。配置 `OPENROUTER_API_KEY` 和 `EMBEDDING_MODEL`，并启动 `CHROMA_URL` 指向的本机 Chroma 后，服务会为现行文档建向量索引并使用混合检索。向量不可用时混合检索回退到关键词。
+默认使用 PostgreSQL 全文检索，保留中文分词和故障码匹配。配置 `OPENROUTER_API_KEY` 和 `EMBEDDING_MODEL`，并启动 `CHROMA_URL` 指向的本机 Chroma 后，服务会为现行文档建向量索引并使用混合检索。向量不可用时混合检索回退到关键词。
 
 ```sh
 python3 -m venv .venv
@@ -47,8 +49,8 @@ PDF 默认使用本机 `~/.local/bin/mineru-kit` 的 Standard 模型，可用 `M
 
 ## 验证与评测
 
-`npm test` 运行后端和评测工具测试，`npm run typecheck` 检查前后端类型。
+`npm test` 运行后端和评测工具测试。请将 `TEST_POSTGRES_URL` 配置为独立测试库的连接 URL；测试账号需要创建 schema 的权限。`npm run typecheck` 检查前后端类型。
 
-`npm run diagnostics:retrieval` 用固定向量验证本机 Chroma 和 SQLite。用 `-- --verify-only` 复查已有索引，用 `-- --openrouter` 测试真实向量。`npm run diagnostics:serve` 在默认端口 `8787` 提供独立的合成资料诊断接口。
+`npm run diagnostics:retrieval` 用固定向量验证本机 Chroma 和 PostgreSQL。用 `-- --verify-only` 复查已有索引，用 `-- --openrouter` 测试真实向量。`npm run diagnostics:serve` 在默认端口 `8787` 提供独立的合成资料诊断接口。
 
 评测工具支持关键词、向量、混合检索以及基础问答与 Agent 对照。运行和判分细节见 [评测说明](eval/README.md)。

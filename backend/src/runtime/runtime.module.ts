@@ -40,41 +40,30 @@ const optionsToken = Symbol('RUNTIME_OPTIONS');
 
 @Injectable()
 export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShutdown {
-  readonly store: KnowledgeStore;
+  store!: KnowledgeStore;
   readonly pdfMode: 'cloud' | 'local';
   readonly answerer?: typeof codexAnswer;
   readonly planner?: typeof codexAgentPlan;
-  readonly vectors?: VectorSearch;
-  readonly defaultMode: RetrievalMode;
+  vectors?: VectorSearch;
+  defaultMode: RetrievalMode = 'keyword';
   private readonly ownsStore: boolean;
-  private readonly worker?: ReturnType<typeof createWorker>;
-  private readonly vectorIndex?: ReturnType<typeof createVectorIndex>;
+  private worker?: ReturnType<typeof createWorker>;
+  private vectorIndex?: ReturnType<typeof createVectorIndex>;
+  private readonly options: RuntimeOptions;
   private workerTimer?: ReturnType<typeof setInterval>;
   private vectorTimer?: ReturnType<typeof setInterval>;
 
   constructor(@Inject(optionsToken) options: RuntimeOptions) {
+    this.options = options;
     const env = options.externalServices ? process.env : {};
     const pdfMode = options.pdfMode ?? env.MINERU_PROVIDER ?? 'local';
     const provider = env.LLM_PROVIDER ?? 'off';
     if (pdfMode !== 'local' && pdfMode !== 'cloud') throw new Error('Use MINERU_PROVIDER=local or cloud');
     if (provider !== 'codex' && provider !== 'off') throw new Error('Use LLM_PROVIDER=codex or off');
-    const dataDir = resolve(options.dataDir ?? env.DATA_DIR ?? '.data');
-    const { OPENROUTER_API_KEY: apiKey, EMBEDDING_MODEL: model } = env;
     this.pdfMode = pdfMode;
     this.answerer = options.answerer ?? (provider === 'codex' ? codexAnswer : undefined);
     this.planner = options.planner ?? (provider === 'codex' && env.AGENT_ENABLED === '1' ? codexAgentPlan : undefined);
     this.ownsStore = options.store === undefined;
-    this.store = options.store ?? new KnowledgeStore(dataDir);
-    try {
-      this.vectorIndex = apiKey && model ? createVectorIndex(this.store, { apiKey, model, namespace: dataDir }) : undefined;
-      this.vectors = options.vectors ?? this.vectorIndex;
-      this.defaultMode = this.vectors ? 'hybrid' : 'keyword';
-      if (options.externalServices) this.worker = createWorker(this.store, env.MINERU_TOKEN, undefined, pdfMode === 'local'
-        ? (file) => parseLocalMineru(file, env.MINERU_BIN) : undefined);
-    } catch (error) {
-      if (this.ownsStore) this.store.close();
-      throw error;
-    }
   }
 
   get agentAvailable() { return Boolean(this.answerer && this.planner); }
@@ -83,10 +72,25 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
     return retrieve(this.store, { username, query, library, mode, signal }, this.vectors);
   }
 
-  onModuleInit() {
+  async onModuleInit() {
+    const options = this.options;
+    const env = options.externalServices ? process.env : {};
+    const dataDir = resolve(options.dataDir ?? env.DATA_DIR ?? '.data');
+    const { OPENROUTER_API_KEY: apiKey, EMBEDDING_MODEL: model } = env;
+    try {
+      this.store = options.store ?? await KnowledgeStore.open(dataDir);
+      this.vectorIndex = apiKey && model ? createVectorIndex(this.store, { apiKey, model, namespace: dataDir }) : undefined;
+      this.vectors = options.vectors ?? this.vectorIndex;
+      this.defaultMode = this.vectors ? 'hybrid' : 'keyword';
+      if (options.externalServices) this.worker = createWorker(this.store, env.MINERU_TOKEN, undefined, this.pdfMode === 'local'
+        ? (file) => parseLocalMineru(file, env.MINERU_BIN) : undefined);
+      if (this.worker) await this.store.resumeJobs();
+    } catch (error) {
+      if (this.ownsStore) await this.store?.close();
+      throw error;
+    }
     const worker = this.worker;
     if (worker) {
-      this.store.resumeJobs();
       this.workerTimer = setInterval(() => void worker.tick().catch(console.error), 600);
     }
     const index = this.vectorIndex;
@@ -108,7 +112,7 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
 
   async onApplicationShutdown() {
     await Promise.allSettled([this.worker?.waitForIdle(), this.vectorIndex?.waitForIdle()]);
-    if (this.ownsStore) this.store.close();
+    if (this.ownsStore) await this.store.close();
   }
 }
 
@@ -116,9 +120,9 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
 export class SessionGuard implements CanActivate {
   constructor(@Inject(Runtime) private readonly runtime: Runtime) {}
 
-  canActivate(context: ExecutionContext) {
+  async canActivate(context: ExecutionContext) {
     const request = context.switchToHttp().getRequest<AuthRequest>();
-    const username = this.runtime.store.user(sessionToken(request));
+    const username = await this.runtime.store.user(sessionToken(request));
     if (!username) throw new UnauthorizedException('请先登录');
     request.username = username;
     return true;

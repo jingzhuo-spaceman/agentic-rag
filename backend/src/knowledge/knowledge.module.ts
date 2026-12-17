@@ -20,26 +20,26 @@ class AnswersService {
     if (strategy === 'agent' && (!planner || !answerer)) throw new ServiceUnavailableException('Agent 问答未启用');
     const { username, requestSignal: signal } = request;
     const scope = typeof library === 'string' && library ? library : null;
-    const loggedIn = () => store.user(sessionToken(request)) === username;
+    const loggedIn = async () => await store.user(sessionToken(request)) === username;
     const search = (query: string, searchSignal: AbortSignal) => this.runtime.search(username, query, scope, searchSignal);
-    const authorize = ({ id }: Source) => Boolean(store.source(username, id));
+    const permittedSources = (sources: readonly Source[]) => store.sources(username, sources.map(({ id }) => id));
     const agent = strategy === 'agent' && planner && answerer ? await runAgent({
       question, search, answer: answerer, assess: planner, signal,
-      authorize: (source) => loggedIn() && authorize(source),
-      hasScope: () => loggedIn() && store.vectorScope(username, scope).length > 0,
+      authorize: async ({ id }) => await loggedIn() && Boolean(await store.source(username, id)),
+      hasScope: async () => await loggedIn() && (await store.vectorScope(username, scope)).length > 0,
     }) : undefined;
     const result = agent ?? await search(question, signal);
     if (signal.aborted) throw new HttpException('请求已取消', 499);
-    if (!loggedIn()) throw new UnauthorizedException('请先登录');
-    const sources = result.sources.filter(authorize);
+    if (!await loggedIn()) throw new UnauthorizedException('请先登录');
+    const sources = await permittedSources(result.sources);
     const retrieval = result.retrieval ?? { mode: defaultMode, degraded: false };
     const details = agent ? { agent: { action: agent.action, searches: agent.searches, modelCalls: agent.modelCalls } } : {};
-    const respond = (status: string, evidence: Source[], answer?: string, citations?: { number: string; url: string }[]) => ({
-      ...details, status, answer, citations, sources: evidence.map(withLink), answerId: store.recordAnswer(username), retrieval,
+    const respond = async (status: string, evidence: Source[], answer?: string, citations?: { number: string; url: string }[]) => ({
+      ...details, status, answer, citations, sources: evidence.map(withLink), answerId: await store.recordAnswer(username), retrieval,
     });
     const missing = (available: Source[] = []) => respond('insufficient', available, '现有资料缺少依据，无法确认。', []);
-    const fallback = () => {
-      const permitted = sources.filter(authorize);
+    const fallback = async () => {
+      const permitted = await permittedSources(sources);
       return permitted.length ? respond('generation_unavailable', permitted) : missing();
     };
     if (agent && sources.length !== result.sources.length) return missing();
@@ -55,8 +55,8 @@ class AnswersService {
     try {
       const response = agent ? agent.answer : await answerer(question, evidence, signal);
       if (signal.aborted) throw new HttpException('请求已取消', 499);
-      if (!loggedIn()) throw new UnauthorizedException('请先登录');
-      if (!sources.every(authorize)) return missing();
+      if (!await loggedIn()) throw new UnauthorizedException('请先登录');
+      if ((await permittedSources(sources)).length !== sources.length) return missing();
       if (!response?.citations.length) return missing(sources);
       const citations = [...new Set(response.citations)].map((number) => {
         const index = evidence.findIndex(({ id }) => id === number);
@@ -66,7 +66,7 @@ class AnswersService {
       return respond('answered', sources, response.answer, citations);
     } catch {
       if (signal.aborted) throw new HttpException('请求已取消', 499);
-      if (!loggedIn()) throw new UnauthorizedException('请先登录');
+      if (!await loggedIn()) throw new UnauthorizedException('请先登录');
       return fallback();
     }
   }
@@ -87,13 +87,14 @@ class KnowledgeController {
     const { username, requestSignal: signal } = request;
     const { store } = this.runtime;
     const result = await this.runtime.search(username, query, library || null, signal, mode);
-    if (store.user(sessionToken(request)) !== username) throw new UnauthorizedException('请先登录');
-    return { sources: result.sources.filter(({ id }) => store.source(username, id)).map(withLink), retrieval: result.retrieval };
+    if (await store.user(sessionToken(request)) !== username) throw new UnauthorizedException('请先登录');
+    const sources = await store.sources(username, result.sources.map(({ id }) => id));
+    return { sources: sources.map(withLink), retrieval: result.retrieval };
   }
 
   @Get('sources/:id')
-  source(@Req() request: AuthRequest, @Param('id') id: string) {
-    const source = this.runtime.store.source(request.username, id);
+  async source(@Req() request: AuthRequest, @Param('id') id: string) {
+    const source = await this.runtime.store.source(request.username, id);
     if (!source) throw new NotFoundException('未找到原文');
     return withLink(source);
   }
@@ -104,12 +105,12 @@ class KnowledgeController {
 
   @Post('answers/:id/feedback')
   @HttpCode(204)
-  feedback(@Req() request: AuthRequest, @Param('id') id: string, @Body() input: unknown) {
+  async feedback(@Req() request: AuthRequest, @Param('id') id: string, @Body() input: unknown) {
     const { rating } = jsonObject(input);
     if (rating !== 'helpful' && rating !== 'incorrect' && rating !== 'missing_evidence') {
       throw new BadRequestException('反馈类型无效');
     }
-    if (!this.runtime.store.feedback(request.username, id, rating)) throw new NotFoundException('未找到回答');
+    if (!await this.runtime.store.feedback(request.username, id, rating)) throw new NotFoundException('未找到回答');
   }
 }
 

@@ -7,7 +7,7 @@ export function createWorker(store: KnowledgeStore, token?: string, parse = pars
   let active: Promise<boolean> | undefined;
 
   async function processOne() {
-    const job = store.claim();
+    const job = await store.claim();
     if (!job) return false;
     let markdown: string;
     try {
@@ -16,11 +16,11 @@ export function createWorker(store: KnowledgeStore, token?: string, parse = pars
         if (local) {
           markdown = await local(filePath);
         } else {
-          if (store.localPdf(job.id)) throw new Error('该 PDF 仅允许本机解析');
+          if (await store.localPdf(job.id)) throw new Error('该 PDF 仅允许本机解析');
           if (!token) throw new Error('尚未配置 MinerU Token');
           const result = await parse({ filePath, token, batchId: job.batchId, saveBatchId: (id) => store.saveBatch(job.id, id) });
           if (result.state === 'pending') {
-            store.delay(job.id);
+            await store.delay(job.id);
             return true;
           }
           markdown = result.markdown;
@@ -31,12 +31,12 @@ export function createWorker(store: KnowledgeStore, token?: string, parse = pars
       const sections = markdownSections(markdown);
       if (sections.length === 0) throw new Error('文档没有可检索的正文');
       if (sections.length > 4000) throw new Error('文档的段落过多');
-      store.ready(job.id, sections);
+      await store.ready(job.id, sections);
     } catch (error) {
       const message = job.format === 'pdf' && error instanceof Error
         ? error.message : error instanceof TypeError ? 'Markdown 必须使用 UTF-8 编码' :
           error instanceof Error && error.message.startsWith('文档') ? error.message : '无法处理文件';
-      store.fail(job.id, message.slice(0, 250));
+      await store.fail(job.id, message.slice(0, 250));
     }
     return true;
   }

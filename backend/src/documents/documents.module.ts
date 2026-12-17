@@ -11,17 +11,17 @@ class DocumentsController {
   constructor(@Inject(Runtime) private readonly runtime: Runtime) {}
 
   @Get('documents')
-  list(@Req() request: AuthRequest) {
-    return { documents: this.runtime.store.managed(request.username) };
+  async list(@Req() request: AuthRequest) {
+    return { documents: await this.runtime.store.managed(request.username) };
   }
 
   @Post('documents')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: maxFile + 1, files: 1, fields: 8, fieldSize: 8192, parts: 10 } }))
-  upload(@Req() request: AuthRequest, @Body() input: unknown, @UploadedFile() file: Express.Multer.File | undefined,
+  async upload(@Req() request: AuthRequest, @Body() input: unknown, @UploadedFile() file: Express.Multer.File | undefined,
     @Res({ passthrough: true }) response: Response) {
     const { library, key, title, allowExternal } = jsonObject(input);
     const { store, pdfMode } = this.runtime;
-    if (typeof library !== 'string' || !store.isAdmin(request.username, library)) {
+    if (typeof library !== 'string' || !await store.isAdmin(request.username, library)) {
       throw new ForbiddenException('需要该库的管理员权限');
     }
     if (typeof key !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(key) ||
@@ -42,47 +42,47 @@ class DocumentsController {
       throw new BadRequestException('需要授权 MinerU 云端处理此 PDF');
     }
     if (format === 'md' && bytes.includes(0)) throw new BadRequestException('Markdown 必须是文本文件');
-    const uploaded = store.upload({ library, key, title: title.trim(), filename, format, bytes,
+    const uploaded = await store.upload({ library, key, title: title.trim(), filename, format, bytes,
       localPdf: format === 'pdf' && pdfMode === 'local' });
     response.status(uploaded.duplicate ? 200 : 202);
     return uploaded;
   }
 
   @Get('versions/:id/preview')
-  preview(@Req() request: AuthRequest, @Param('id') id: string) {
-    this.requireVersion(request.username, id);
-    return { sources: this.runtime.store.preview(id).map(withLink) };
+  async preview(@Req() request: AuthRequest, @Param('id') id: string) {
+    await this.requireVersion(request.username, id);
+    return { sources: (await this.runtime.store.preview(id)).map(withLink) };
   }
 
   @Post('versions/:id/publish')
   @HttpCode(204)
-  publish(@Req() request: AuthRequest, @Param('id') id: string) {
-    this.requireVersion(request.username, id);
-    this.runtime.store.publish(id);
+  async publish(@Req() request: AuthRequest, @Param('id') id: string) {
+    await this.requireVersion(request.username, id);
+    await this.runtime.store.publish(id);
   }
 
   @Post('versions/:id/retry')
   @HttpCode(204)
-  retry(@Req() request: AuthRequest, @Param('id') id: string) {
-    this.requireVersion(request.username, id);
-    this.runtime.store.retry(id);
+  async retry(@Req() request: AuthRequest, @Param('id') id: string) {
+    await this.requireVersion(request.username, id);
+    await this.runtime.store.retry(id);
   }
 
   @Post('documents/:id/withdraw')
   @HttpCode(204)
-  withdraw(@Req() request: AuthRequest, @Param('id') id: string) {
-    if (!this.canManageDocument(request.username, id)) throw new NotFoundException('未找到文档');
-    this.runtime.store.withdraw(id);
+  async withdraw(@Req() request: AuthRequest, @Param('id') id: string) {
+    if (!await this.canManageDocument(request.username, id)) throw new NotFoundException('未找到文档');
+    await this.runtime.store.withdraw(id);
   }
 
-  private canManageDocument(username: string, id: string) {
-    const document = this.runtime.store.document(id);
+  private async canManageDocument(username: string, id: string) {
+    const document = await this.runtime.store.document(id);
     return document && this.runtime.store.isAdmin(username, document.library);
   }
 
-  private requireVersion(username: string, id: string) {
-    const version = this.runtime.store.version(id);
-    if (!version || !this.canManageDocument(username, version.documentId)) throw new NotFoundException('未找到版本');
+  private async requireVersion(username: string, id: string) {
+    const version = await this.runtime.store.version(id);
+    if (!version || !await this.canManageDocument(username, version.documentId)) throw new NotFoundException('未找到版本');
   }
 }
 

@@ -10,16 +10,16 @@ const insufficient = '现有资料缺少依据，无法确认。';
 const sourcePath = (id: string) => `/api/sources/${id}`;
 const withLink = (source: Source) => ({ ...source, url: sourcePath(source.id) });
 
-export function createApp(store: ReturnType<typeof openStore>, answerer?: Answerer) {
+export function createApp(store: Awaited<ReturnType<typeof openStore>>, answerer?: Answerer) {
   const app = new Hono();
   app.get('/health', (c) => c.json({ status: 'ok' }));
-  app.get('/api/search', (c) => {
+  app.get('/api/search', async (c) => {
     const query = c.req.query('q')?.trim();
     if (!query || query.length > 500) return c.json({ error: '查询应为 1 至 500 个字符。' }, 400);
-    return c.json({ sources: store.search(query, ENGINEERING).map(withLink) });
+    return c.json({ sources: (await store.search(query, ENGINEERING)).map(withLink) });
   });
-  app.get('/api/sources/:id', (c) => {
-    const source = store.read(c.req.param('id'), ENGINEERING);
+  app.get('/api/sources/:id', async (c) => {
+    const source = await store.read(c.req.param('id'), ENGINEERING);
     if (!source) return c.notFound();
     return c.json(withLink(source));
   });
@@ -32,7 +32,7 @@ export function createApp(store: ReturnType<typeof openStore>, answerer?: Answer
       ? body.question.trim() : '';
     if (!question || question.length > 500) return c.json({ error: '问题应为 1 至 500 个字符。' }, 400);
 
-    const matches = store.search(question, ENGINEERING);
+    const matches = await store.search(question, ENGINEERING);
     if (matches.length === 0) return c.json({ status: 'insufficient', answer: insufficient, citations: [] });
     const fallback = () => c.json({ status: 'generation_unavailable', sources: matches.map(withLink) });
     if (!answerer) return fallback();
