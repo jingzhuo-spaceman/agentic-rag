@@ -46,6 +46,41 @@ test('deduplicates concurrent uploads and enforces a single current version', as
   assert.deepEqual(await store.sources('reader', [source.id]), []);
 });
 
+test('keyword BM25 uses scoped rarity, normalizes length, and saturates repeated terms', async (t) => {
+  const options = await testDatabase(t);
+  const dataDir = await mkdtemp(join(tmpdir(), 'rag-postgres-bm25-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = await KnowledgeStore.open(dataDir, options);
+  t.after(() => store.close());
+  await store.createUser('reader', 'reader-password', { general: 'reader' });
+  await store.createUser('admin', 'admin-password', { general: 'admin', engineering: 'admin' });
+
+  async function index(library: string, key: string, texts: string[], publish = true) {
+    const { id } = await store.upload({ library, key, title: key, filename: `${key}.md`, format: 'md',
+      bytes: Buffer.from(texts.join('\n')) });
+    assert.equal((await store.claim())?.id, id);
+    assert.equal(await store.ready(id, texts.map((text) => ({ section: '', text }))), true);
+    if (publish) await store.publish(id);
+  }
+
+  await index('general', 'ranking', ['common common filler filler', 'scarce filler filler filler',
+    'common filler filler filler', 'common filler other other', 'common filler more more',
+    'guide short', 'guide expanded example with more words',
+    'gain gain gain gain gain filler', 'gain gain offset offset filler filler', 'offset filler filler filler filler filler']);
+  const first = async (username: string, query: string, library: string | null = null) =>
+    (await store.search(username, query, library, 1))[0]?.text;
+  assert.equal(await first('reader', 'common scarce'), 'scarce filler filler filler');
+  assert.equal(await first('reader', 'guide'), 'guide short');
+  assert.equal(await first('reader', 'gain offset'), 'gain gain offset offset filler filler');
+
+  const hidden = Array.from({ length: 16 }, (_, i) => `scarce overview chapter ${i}`);
+  await index('engineering', 'restricted', hidden);
+  await index('general', 'unpublished', hidden, false);
+  assert.equal(await first('reader', 'common scarce'), 'scarce filler filler filler');
+  assert.equal(await first('admin', 'common scarce', 'general'), 'scarce filler filler filler');
+  assert.equal(await first('admin', 'common scarce'), 'common common filler filler');
+});
+
 test('opening an existing PostgreSQL database expands its document format check without losing versions', async (t) => {
   const options = await testDatabase(t);
   const dataDir = await mkdtemp(join(tmpdir(), 'rag-postgres-formats-'));

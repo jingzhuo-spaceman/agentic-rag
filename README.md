@@ -35,7 +35,7 @@ npm start
 
 ## 模型与文档解析
 
-默认使用 PostgreSQL 全文检索，保留中文分词和故障码匹配。配置 `OPENROUTER_API_KEY` 和 `EMBEDDING_MODEL`，并启动 `CHROMA_URL` 指向的本机 Chroma 后，服务会为现行文档建向量索引并使用混合检索。向量不可用时混合检索回退到关键词。
+默认使用 PostgreSQL 全文索引召回、BM25 排序，保留中文分词和故障码匹配。BM25 在查询时按用户有权访问、且符合所选知识库的现行文档分块统计词频和平均长度，无需数据库扩展或重建索引；大语料下应基准测试查询开销。配置 `OPENROUTER_API_KEY` 和 `EMBEDDING_MODEL`，并启动 `CHROMA_URL` 指向的本机 Chroma 后，服务会为现行文档建向量索引并使用混合检索。向量不可用时混合检索回退到关键词。
 
 ```sh
 python3 -m venv .venv
