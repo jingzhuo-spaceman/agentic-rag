@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createPool, transaction } from '../../src/database/postgres.ts';
-import { ftsMatch, words } from '../../src/retrieval/keywords.ts';
+import { keywordQuery, words } from '../../src/retrieval/keywords.ts';
+import { bm25Ranking } from '../../src/retrieval/bm25.ts';
 
 export type Source = { id: string; library: string; title: string; section: string; text: string };
 export const ENGINEERING = 'engineering';
@@ -49,13 +50,20 @@ export async function openStore(connectionString?: string, schema?: string) {
       });
     },
     async search(query: string, library: string): Promise<Source[]> {
-      const match = ftsMatch(query);
+      const { match, terms, codes } = keywordQuery(query);
       if (!match) return [];
       const result = await pool.query<Source>(`
-        SELECT id, library, title, section, text FROM diagnostic_sources
-        WHERE library = $2 AND search_vector @@ to_tsquery('simple', $1)
-        ORDER BY ts_rank(search_vector, to_tsquery('simple', $1)) DESC, id LIMIT 5
-      `, [match, library]);
+        WITH corpus AS NOT MATERIALIZED (
+          SELECT id, library, title, section, text, search_vector AS search FROM diagnostic_sources WHERE library = $2
+        ), matches AS (
+          SELECT id,search FROM corpus WHERE search @@ to_tsquery('simple', $1)
+        ), query_terms AS (
+          SELECT tsvector_to_array(to_tsvector('simple', $3)) AS lexemes
+        ), ${bm25Ranking}
+        SELECT c.id,c.library,c.title,c.section,c.text FROM bm25_scores s JOIN corpus c ON c.id=s.id
+        WHERE ($4::text IS NULL OR c.search @@ to_tsquery('simple', $4))
+        ORDER BY s.score DESC NULLS LAST,c.id LIMIT 5
+      `, [match, library, terms, codes]);
       return result.rows;
     },
     async read(id: string, library: string): Promise<Source | undefined> {

@@ -6,10 +6,11 @@ export function words(text: string): string[] {
     .map(({ segment }) => segment.toLowerCase());
 }
 
-export function ftsMatch(query: string, requireCodes = true): string {
-  const codes = requireCodes ? errorCodes(query) : [];
-  const terms = codes.length ? codes : [...new Set(words(query))].slice(0, 24);
-  return terms.map((term) => `'${term.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`).join(codes.length ? ' & ' : ' | ');
+export function keywordQuery(query: string) {
+  const terms = [...new Set(words(query))].slice(0, 24);
+  const match = (tokens: string[], separator: string) =>
+    tokens.map((term) => `'${term.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`).join(separator);
+  return { match: match(terms, ' | '), terms: terms.join(' '), codes: match(errorCodes(query), ' & ') || null };
 }
 
 export function errorCodes(query: string): string[] {

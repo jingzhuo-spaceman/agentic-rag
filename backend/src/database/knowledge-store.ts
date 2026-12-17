@@ -2,7 +2,8 @@ import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { Pool, PoolClient } from 'pg';
-import { errorCodes, ftsMatch, words } from '../retrieval/keywords.ts';
+import { keywordQuery, words } from '../retrieval/keywords.ts';
+import { bm25Ranking } from '../retrieval/bm25.ts';
 import type { Section } from '../documents/markdown.ts';
 import type { DocumentFormat } from '../documents/formats.ts';
 import { createPool, transaction } from './postgres.ts';
@@ -287,17 +288,22 @@ export class KnowledgeStore {
   }
 
   async search(username: string, query: string, library: string | null, limit = 5) {
-    const match = ftsMatch(query, false);
+    const { match, terms, codes } = keywordQuery(query);
     if (!match) return [];
-    const codes = errorCodes(query).length ? ftsMatch(query) : null;
-    return (await this.db.query<Source>(`SELECT c.id,c.section,c.text,d.title,d.library FROM chunks c
+    return (await this.db.query<Source>(`WITH corpus AS NOT MATERIALIZED (
+      SELECT c.id,c.version_id,c.section,c.text,c.search,d.title,d.library FROM chunks c
       JOIN documents d ON d.current_version_id=c.version_id
       JOIN access a ON a.library=d.library AND a.username=$1
-      CROSS JOIN (SELECT to_tsquery('simple', $2) terms, to_tsquery('simple', $5) codes) q
-      WHERE d.withdrawn=0 AND c.search @@ q.terms AND ($3::text IS NULL OR d.library=$3)
-      AND (q.codes IS NULL OR EXISTS (SELECT 1 FROM chunks code_chunk
-        WHERE code_chunk.version_id=c.version_id AND code_chunk.search @@ q.codes))
-      ORDER BY ts_rank(c.search,q.terms) DESC,c.id LIMIT $4`, [username, match, library, limit, codes])).rows;
+      WHERE d.withdrawn=0 AND ($3::text IS NULL OR d.library=$3)
+    ), matches AS (
+      SELECT id,search FROM corpus WHERE search @@ to_tsquery('simple', $2)
+    ), query_terms AS (
+      SELECT tsvector_to_array(to_tsvector('simple', $6)) AS lexemes
+    ), ${bm25Ranking}
+    SELECT c.id,c.section,c.text,c.title,c.library FROM bm25_scores s JOIN corpus c ON c.id=s.id
+    WHERE ($5::text IS NULL OR EXISTS (SELECT 1 FROM chunks code_chunk
+      WHERE code_chunk.version_id=c.version_id AND code_chunk.search @@ to_tsquery('simple', $5)))
+    ORDER BY s.score DESC NULLS LAST,c.id LIMIT $4`, [username, match, library, limit, codes, terms])).rows;
   }
 
   async source(username: string, id: string) {
