@@ -1,0 +1,49 @@
+{
+  "name": "local-rag",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "dev": "npm run build:server && npm start",
+    "start": "node --env-file-if-exists=.env backend/dist/src/main.js",
+    "build": "npm run build:server && vite build frontend",
+    "build:server": "tsc -p backend/tsconfig.json",
+    "seed:demo": "node --env-file-if-exists=.env backend/scripts/seed-demo.ts",
+    "diagnostics:retrieval": "node --env-file-if-exists=.env backend/tools/diagnostics/check-retrieval.ts",
+    "diagnostics:serve": "node --env-file-if-exists=.env backend/tools/diagnostics/server.ts",
+    "test": "npm run build:server && node --test backend/test/*.test.ts backend/dist/test/api.e2e.js eval/*.test.mjs",
+    "typecheck": "tsc -p frontend/tsconfig.json && tsc -p backend/tsconfig.test.json --noEmit"
+  },
+  "dependencies": {
+    "@astryxdesign/core": "^0.7.27",
+    "@astryxdesign/theme-neutral": "^0.7.27",
+    "@hono/node-server": "^1.19.11",
+    "@langchain/core": "^1.5.6",
+    "@langchain/langgraph": "^1.8.1",
+    "@nestjs/common": "^12.7.2",
+    "@nestjs/core": "^12.7.2",
+    "@nestjs/platform-express": "^12.7.2",
+    "@stylexjs/stylex": "^0.19.2",
+    "chromadb": "3.5.0",
+    "express": "^5.3.0",
+    "hono": "^4.12.0",
+    "lucide-react": "^1.93.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@astryxdesign/cli": "^0.7.27",
+    "@types/express": "^5.0.6",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^6.0.0",
+    "vite": "^8.4.4"
+  }
+}

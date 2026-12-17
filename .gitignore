@@ -1,0 +1,11 @@
+/node_modules/
+/.venv/
+/.data/
+/.omx/
+/output/
+.DS_Store
+/.env
+/.env.*
+!/.env.example
+/frontend/dist/
+/backend/dist/

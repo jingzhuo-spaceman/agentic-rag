@@ -1,0 +1,13 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "experimentalDecorators": true,
+    "erasableSyntaxOnly": false,
+    "noEmit": false,
+    "noEmitOnError": true,
+    "rootDir": ".",
+    "outDir": "dist",
+    "types": ["node", "express", "multer"]
+  },
+  "include": ["src/**/*.ts", "test/api.e2e.ts"]
+}
