@@ -1,7 +1,7 @@
 export type LibraryInfo = { id: string; name: string; role: 'reader' | 'admin' };
 export type User = { username: string; libraries: LibraryInfo[]; pdfMode?: 'local' | 'cloud'; agentAvailable?: boolean };
 export type Source = { id: string; library: string; title: string; section: string; text: string; url: string };
-export type Answer = { status: 'answered' | 'insufficient' | 'generation_unavailable' | 'clarification_required'; answer?: string; citations?: { number: string; url: string }[]; sources: Source[]; answerId?: string; retrieval?: { mode: string; degraded: boolean } };
+export type Answer = { status: 'answered' | 'insufficient' | 'generation_unavailable' | 'clarification_required'; answer?: string; citations?: { number: string; url: string }[]; sources: Source[]; answerId?: string; conversationId?: string; retrieval?: { mode: string; degraded: boolean } };
 export type Rating = 'helpful' | 'incorrect' | 'missing_evidence';
 export type Version = { id: string; state: 'queued' | 'processing' | 'ready' | 'published' | 'superseded' | 'failed'; filename: string; attempts: number; error: string | null; createdAt: number };
 export type Document = { id: string; key: string; title: string; library: string; withdrawn: boolean; currentVersionId: string | null; versions: Version[] };

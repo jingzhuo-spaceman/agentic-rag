@@ -2,8 +2,10 @@ import { BadRequestException, Body, Controller, ForbiddenException, Get, HttpCod
   NotFoundException, Param, PayloadTooLargeException, Post, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
+import { randomUUID } from 'node:crypto';
 import { jsonObject, maxFile, Runtime, SessionGuard, withLink } from '../runtime/runtime.module.ts';
 import type { AuthRequest } from '../runtime/runtime.module.ts';
+import { uploadFormat } from './formats.ts';
 
 @Controller('api/manage')
 @UseGuards(SessionGuard)
@@ -11,78 +13,81 @@ class DocumentsController {
   constructor(@Inject(Runtime) private readonly runtime: Runtime) {}
 
   @Get('documents')
-  list(@Req() request: AuthRequest) {
-    return { documents: this.runtime.store.managed(request.username) };
+  async list(@Req() request: AuthRequest) {
+    return { documents: await this.runtime.store.managed(request.username) };
   }
 
   @Post('documents')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: maxFile + 1, files: 1, fields: 8, fieldSize: 8192, parts: 10 } }))
-  upload(@Req() request: AuthRequest, @Body() input: unknown, @UploadedFile() file: Express.Multer.File | undefined,
+  async upload(@Req() request: AuthRequest, @Body() input: unknown, @UploadedFile() file: Express.Multer.File | undefined,
     @Res({ passthrough: true }) response: Response) {
-    const { library, key, title, allowExternal } = jsonObject(input);
+    const { library, key = '', title = '', allowExternal } = jsonObject(input);
     const { store, pdfMode } = this.runtime;
-    if (typeof library !== 'string' || !store.isAdmin(request.username, library)) {
+    if (typeof library !== 'string' || !await store.isAdmin(request.username, library)) {
       throw new ForbiddenException('需要该库的管理员权限');
     }
-    if (typeof key !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(key) ||
-        typeof title !== 'string' || !title.trim() || title.length > 120 || !file?.size) {
-      throw new BadRequestException('需要文档标识、标题和非空文件');
+    if (!file?.size) throw new BadRequestException('请选择非空文件');
+    const documentKey = typeof key === 'string' ? key.trim() : null;
+    if (documentKey === null || (documentKey && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(documentKey))) {
+      throw new BadRequestException('文档标识须以小写英文字母或数字开头，只能包含小写英文字母、数字、连字符和下划线，最多 64 个字符，也可留空自动生成');
     }
+    const documentTitle = typeof title === 'string' ? title.trim() : null;
+    if (documentTitle === null || documentTitle.length > 120) throw new BadRequestException('文档标题最多 120 个字符');
     if (file.size > maxFile) throw new PayloadTooLargeException('文件大小上限为 10 MB');
     // Busboy decodes the multipart filename parameter as Latin-1 by default.
     const decoded = Buffer.from(file.originalname, 'latin1').toString('utf8');
     const original = /[^\u0000-\u00FF]/.test(file.originalname) || decoded.includes('\uFFFD') ? file.originalname : decoded;
     const filename = original.replace(/^.*[/\\]/, '').slice(0, 240);
-    const extension = filename.match(/\.(md|markdown|pdf)$/i)?.[1].toLowerCase();
-    if (!extension) throw new BadRequestException('支持 Markdown 和 PDF 文件');
-    const format = extension === 'pdf' ? 'pdf' : 'md';
+    const format = uploadFormat(filename);
+    if (!format) throw new BadRequestException('支持 Markdown、PDF、Word、PPT、Excel、HTML 和常见图片格式');
     const bytes = file.buffer;
     if (format === 'pdf' && bytes.toString('ascii', 0, 5) !== '%PDF-') throw new BadRequestException('需要有效的 PDF 文件');
     if (format === 'pdf' && pdfMode === 'cloud' && allowExternal !== 'true') {
       throw new BadRequestException('需要授权 MinerU 云端处理此 PDF');
     }
     if (format === 'md' && bytes.includes(0)) throw new BadRequestException('Markdown 必须是文本文件');
-    const uploaded = store.upload({ library, key, title: title.trim(), filename, format, bytes,
+    const filenameTitle = filename.replace(/\.[^.]+$/, '').trim().slice(0, 120);
+    const uploaded = await store.upload({ library, key: documentKey || randomUUID(), title: documentTitle || filenameTitle || '未命名文档', filename, format, bytes,
       localPdf: format === 'pdf' && pdfMode === 'local' });
     response.status(uploaded.duplicate ? 200 : 202);
     return uploaded;
   }
 
   @Get('versions/:id/preview')
-  preview(@Req() request: AuthRequest, @Param('id') id: string) {
-    this.requireVersion(request.username, id);
-    return { sources: this.runtime.store.preview(id).map(withLink) };
+  async preview(@Req() request: AuthRequest, @Param('id') id: string) {
+    await this.requireVersion(request.username, id);
+    return { sources: (await this.runtime.store.preview(id)).map(withLink) };
   }
 
   @Post('versions/:id/publish')
   @HttpCode(204)
-  publish(@Req() request: AuthRequest, @Param('id') id: string) {
-    this.requireVersion(request.username, id);
-    this.runtime.store.publish(id);
+  async publish(@Req() request: AuthRequest, @Param('id') id: string) {
+    await this.requireVersion(request.username, id);
+    await this.runtime.store.publish(id);
   }
 
   @Post('versions/:id/retry')
   @HttpCode(204)
-  retry(@Req() request: AuthRequest, @Param('id') id: string) {
-    this.requireVersion(request.username, id);
-    this.runtime.store.retry(id);
+  async retry(@Req() request: AuthRequest, @Param('id') id: string) {
+    await this.requireVersion(request.username, id);
+    await this.runtime.store.retry(id);
   }
 
   @Post('documents/:id/withdraw')
   @HttpCode(204)
-  withdraw(@Req() request: AuthRequest, @Param('id') id: string) {
-    if (!this.canManageDocument(request.username, id)) throw new NotFoundException('未找到文档');
-    this.runtime.store.withdraw(id);
+  async withdraw(@Req() request: AuthRequest, @Param('id') id: string) {
+    if (!await this.canManageDocument(request.username, id)) throw new NotFoundException('未找到文档');
+    await this.runtime.store.withdraw(id);
   }
 
-  private canManageDocument(username: string, id: string) {
-    const document = this.runtime.store.document(id);
+  private async canManageDocument(username: string, id: string) {
+    const document = await this.runtime.store.document(id);
     return document && this.runtime.store.isAdmin(username, document.library);
   }
 
-  private requireVersion(username: string, id: string) {
-    const version = this.runtime.store.version(id);
-    if (!version || !this.canManageDocument(username, version.documentId)) throw new NotFoundException('未找到版本');
+  private async requireVersion(username: string, id: string) {
+    const version = await this.runtime.store.version(id);
+    if (!version || !await this.canManageDocument(username, version.documentId)) throw new NotFoundException('未找到版本');
   }
 }
 

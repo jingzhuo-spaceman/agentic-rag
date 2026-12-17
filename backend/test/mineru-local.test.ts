@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { parseLocalMineru } from '../src/integrations/mineru-local.ts';
 import { createWorker } from '../src/documents/ingestion-worker.ts';
@@ -34,13 +34,39 @@ test('local parser reports sanitized failures and rejects oversized output', asy
   await assert.rejects(parseLocalMineru('secret.pdf', join(dir, 'missing')), { message: 'Local MinerU processing failed' });
 });
 
+test('local parser isolates uploaded files and selects tiers by format', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'mineru-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executable = join(dir, 'fake');
+  await writeFile(executable, `#!${process.execPath}
+const fs = require('node:fs');
+const { dirname } = require('node:path');
+const [, , , input, , output, , tier, ...options] = process.argv;
+fs.writeFileSync(output, JSON.stringify({ input, tier, options, text: fs.readFileSync(input, 'utf8'), files: fs.readdirSync(dirname(input)) }));
+`);
+  await chmod(executable, 0o700);
+
+  for (const [format, tier] of [['html', 'flash'], ['docx', 'flash'], ['png', 'basic']] as const) {
+    const original = join(dir, `original.${format}`);
+    await writeFile(original, format);
+    const result = JSON.parse(await parseLocalMineru(original, executable, format));
+    assert.notEqual(dirname(result.input), dir);
+    assert.deepEqual(result.files, [`source.${format}`]);
+    assert.equal(result.text, format);
+    assert.equal(result.tier, tier);
+    assert.deepEqual(result.options, format === 'png' ? ['--ocr-mode', 'ocr'] : []);
+    await assert.rejects(readFile(result.input), { code: 'ENOENT' });
+    assert.equal(await readFile(original, 'utf8'), format);
+  }
+});
+
 test('worker selects the injected local parser before cloud', async () => {
   let ready = false;
   const store = {
-    claim: () => ({ id: 'id', format: 'pdf', batchId: null }),
+    claim: async () => ({ id: 'id', format: 'pdf', batchId: null }),
     filePath: () => '/tmp/input.pdf',
-    ready: (_id: string, sections: unknown[]) => { ready = sections.length > 0; },
-    fail: () => assert.fail('worker failed'),
+    ready: async (_id: string, sections: unknown[]) => { ready = sections.length > 0; return ready; },
+    fail: async () => assert.fail('worker failed'),
   } as unknown as KnowledgeStore;
   const worker = createWorker(store, 'token', async () => { throw new Error('cloud called'); }, async (path) => {
     assert.equal(path, '/tmp/input.pdf');

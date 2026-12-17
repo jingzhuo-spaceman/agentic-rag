@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { testDatabase } from './postgres-test.ts';
 import { createApp } from '../tools/diagnostics/app.ts';
 import { ENGINEERING, openStore, sampleSources } from '../tools/diagnostics/store.ts';
 
-function fixture(t: TestContext) {
-  const dir = mkdtempSync(join(tmpdir(), 'rag-p0-test-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const store = openStore(dir);
-  store.replaceSample(sampleSources());
-  return { dir, store };
+async function fixture(t: TestContext) {
+  const database = await testDatabase(t);
+  const store = await openStore(database.connectionString, database.schema);
+  t.after(() => store.close());
+  await store.replaceSample(sampleSources());
+  return { database, store };
 }
 
 function ask(app: ReturnType<typeof createApp>, question: string) {
@@ -20,25 +18,26 @@ function ask(app: ReturnType<typeof createApp>, question: string) {
   });
 }
 
-test('FTS5 searches Chinese and error codes, limits results to the library, and survives reopen', (t) => {
-  const { store, dir } = fixture(t);
-  store.replaceSample(sampleSources());
-  store.close();
-  const reopened = openStore(dir);
+test('PostgreSQL search handles Chinese and error codes, isolates libraries, and survives reopen', async (t) => {
+  const { store, database } = await fixture(t);
+  await store.replaceSample(sampleSources());
+  const reopened = await openStore(database.connectionString, database.schema);
   try {
-    assert.equal(reopened.search('索引重建', ENGINEERING)[0]?.section, 'E102 故障恢复');
-    assert.deepEqual(reopened.search('请问Ｅ１０２怎么恢复', ENGINEERING).map(({ id }) => id), ['e102-1']);
-    assert.deepEqual(reopened.search('E999 索引重建', ENGINEERING), []);
-    assert.deepEqual(reopened.search('E102', 'general'), []);
-    assert.equal(reopened.read('e102-1', 'general'), undefined);
+    assert.equal((await reopened.search('索引重建', ENGINEERING))[0]?.section, 'E102 故障恢复');
+    assert.deepEqual((await reopened.search('请问Ｅ１０２怎么恢复', ENGINEERING)).map(({ id }) => id), ['e102-1']);
+    assert.deepEqual(await reopened.search('E999 索引重建', ENGINEERING), []);
+    assert.deepEqual(await reopened.search('E102', 'general'), []);
+    assert.deepEqual(await reopened.search('!!!', ENGINEERING), []);
+    assert.equal(await reopened.read('e102-1', 'general'), undefined);
+    await assert.rejects(store.replaceSample([sampleSources()[0], sampleSources()[0]]));
+    assert.equal((await reopened.read('e102-1', ENGINEERING))?.section, 'E102 故障恢复');
   } finally {
-    reopened.close();
+    await reopened.close();
   }
 });
 
 test('answers link to the original section and skip generation for an unknown code', async (t) => {
-  const { store } = fixture(t);
-  t.after(() => store.close());
+  const { store } = await fixture(t);
   let calls = 0;
   const app = createApp(store, async (_, evidence) => {
     calls++;
@@ -58,8 +57,7 @@ test('answers link to the original section and skip generation for an unknown co
 });
 
 test('unavailable generation or invalid citation preserves source search', async (t) => {
-  const { store } = fixture(t);
-  t.after(() => store.close());
+  const { store } = await fixture(t);
   for (const app of [
     createApp(store),
     createApp(store, async () => { throw new Error('offline'); }),

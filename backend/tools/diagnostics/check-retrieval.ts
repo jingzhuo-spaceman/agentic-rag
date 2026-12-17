@@ -31,11 +31,11 @@ const client = vectorClient();
 if (!process.argv.includes('--verify-only')) {
   const index = await client.getOrCreateCollection({ name: collection, embeddingFunction: null });
   await index.upsert({ ids: sources.map(({ id }) => id), metadatas: sources.map(({ library }) => ({ library })), embeddings });
-  const store = openStore(process.env.DATA_DIR ?? '.data');
+  const store = await openStore();
   try {
-    store.replaceSample(sources);
+    await store.replaceSample(sources);
   } finally {
-    store.close();
+    await store.close();
   }
 }
 
@@ -44,11 +44,11 @@ for (const [library, expected] of [[ENGINEERING, [sources[0].id]], ['general', [
   const result = await index.query({ queryEmbeddings: [queryVector], where: { library }, nResults: 1 });
   assert.deepEqual(result.ids[0] ?? [], expected);
 }
-const store = openStore(process.env.DATA_DIR ?? '.data');
+const store = await openStore();
 try {
-  assert.equal(store.search('E102 怎么处理', ENGINEERING)[0]?.id, sources[0].id);
-  assert.equal(store.read(sources[0].id, ENGINEERING)?.section, sources[0].section);
+  assert.equal((await store.search('E102 怎么处理', ENGINEERING))[0]?.id, sources[0].id);
+  assert.equal((await store.read(sources[0].id, ENGINEERING))?.section, sources[0].section);
 } finally {
-  store.close();
+  await store.close();
 }
-console.log(`${collection}: ${sources.length} sources, ${queryVector.length} dimensions, Chroma filtering and SQLite lookup passed`);
+console.log(`${collection}: ${sources.length} sources, ${queryVector.length} dimensions, Chroma filtering and PostgreSQL lookup passed`);

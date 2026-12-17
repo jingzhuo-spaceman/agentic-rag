@@ -1,0 +1,117 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 30s
+
+tests:
+  - name: Model alerts are evaluated per instance and stage with a non-cancelled sample floor
+    interval: 1m
+    input_series:
+      - series: 'rag_answer_stage_duration_seconds_count{job="agentic-rag",instance="busy",stage="model_decide",strategy="agent",outcome="succeeded"}'
+        values: '0+8x20'
+      - series: 'rag_answer_stage_duration_seconds_count{job="agentic-rag",instance="busy",stage="model_decide",strategy="agent",outcome="failed"}'
+        values: '0+2x20'
+      - series: 'rag_answer_stage_errors_total{job="agentic-rag",instance="busy",stage="model_decide",reason="timeout"}'
+        values: '0+2x20'
+      - series: 'rag_answer_stage_duration_seconds_count{job="agentic-rag",instance="busy",stage="model_generate",strategy="baseline",outcome="succeeded"}'
+        values: '0+8x20'
+      - series: 'rag_answer_stage_duration_seconds_count{job="agentic-rag",instance="busy",stage="model_generate",strategy="baseline",outcome="failed"}'
+        values: '0+2x20'
+      - series: 'rag_answer_stage_errors_total{job="agentic-rag",instance="busy",stage="model_generate",reason="invalid_output"}'
+        values: '0+2x20'
+      - series: 'rag_answer_stage_duration_seconds_count{job="agentic-rag",instance="quiet",stage="model_generate",strategy="agent",outcome="failed"}'
+        values: '0+1x20'
+      - series: 'rag_answer_stage_errors_total{job="agentic-rag",instance="quiet",stage="model_generate",reason="timeout"}'
+        values: '0+1x20'
+      - series: 'rag_answer_stage_duration_seconds_count{job="agentic-rag",instance="quiet",stage="model_generate",strategy="agent",outcome="cancelled"}'
+        values: '0+100x20'
+      - series: 'rag_answer_stage_errors_total{job="agentic-rag",instance="quiet",stage="model_generate",reason="cancelled"}'
+        values: '0+100x20'
+      - series: 'rag_answer_stage_duration_seconds_count{job="agentic-rag",instance="cancelled",stage="model_generate",strategy="agent",outcome="succeeded"}'
+        values: '0+20x20'
+      - series: 'rag_answer_stage_duration_seconds_count{job="agentic-rag",instance="cancelled",stage="model_generate",strategy="agent",outcome="cancelled"}'
+        values: '0+100x20'
+      - series: 'rag_answer_stage_errors_total{job="agentic-rag",instance="cancelled",stage="model_generate",reason="cancelled"}'
+        values: '0+100x20'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: RagModelTimeoutRateHigh
+        exp_alerts:
+          - exp_labels: {job: agentic-rag, instance: busy, stage: model_decide, severity: warning}
+            exp_annotations:
+              summary: 'High model timeout rate: model_decide on busy'
+              description: 'More than 5% of model stage completions timed out over 15m (at least 20 non-cancelled completions).'
+      - eval_time: 18m
+        alertname: RagModelFailureRateHigh
+        exp_alerts:
+          - exp_labels: {job: agentic-rag, instance: busy, stage: model_decide, severity: warning}
+            exp_annotations:
+              summary: 'High model failure rate: model_decide on busy'
+              description: 'More than 10% of model stage completions failed over 15m (at least 20 non-cancelled completions).'
+          - exp_labels: {job: agentic-rag, instance: busy, stage: model_generate, severity: warning}
+            exp_annotations:
+              summary: 'High model failure rate: model_generate on busy'
+              description: 'More than 10% of model stage completions failed over 15m (at least 20 non-cancelled completions).'
+
+  - name: A pending queue without any success can stall, then clear when drained
+    interval: 1m
+    input_series:
+      - series: 'up{job="agentic-rag",instance="local"}'
+        values: '1x20'
+      - series: 'rag_index_enabled{job="agentic-rag",instance="local",worker="ingestion"}'
+        values: '1x20'
+      - series: 'rag_index_backlog{job="agentic-rag",instance="local",worker="ingestion"}'
+        values: '3x11 0x8'
+      - series: 'rag_index_enabled{job="agentic-rag",instance="local",worker="vector"}'
+        values: '1x20'
+      - series: 'rag_index_backlog{job="agentic-rag",instance="local",worker="vector"}'
+        values: '5x20'
+      - series: 'rag_index_last_success_timestamp_seconds{job="agentic-rag",instance="local",worker="vector"}'
+        values: '_ _ _ _ _ _ _ 420x13'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RagIndexQueueStalled
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RagIndexQueueStalled
+        exp_alerts:
+          - exp_labels: {job: agentic-rag, instance: local, worker: ingestion, severity: warning}
+            exp_annotations:
+              summary: 'Index queue stalled: ingestion on local'
+              description: 'The enabled worker has had a nonempty backlog and no successful batch for 10m.'
+      - eval_time: 16m
+        alertname: RagIndexQueueStalled
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: RagIndexQueueStalled
+        exp_alerts:
+          - exp_labels: {job: agentic-rag, instance: local, worker: vector, severity: warning}
+            exp_annotations:
+              summary: 'Index queue stalled: vector on local'
+              description: 'The enabled worker has had a nonempty backlog and no successful batch for 10m.'
+
+  - name: Disabled workers and failed scrapes do not page as stalled queues
+    interval: 1m
+    input_series:
+      - series: 'up{job="agentic-rag",instance="offline"}'
+        values: '0x20'
+      - series: 'rag_index_enabled{job="agentic-rag",instance="offline",worker="ingestion"}'
+        values: '1x20'
+      - series: 'rag_index_backlog{job="agentic-rag",instance="offline",worker="ingestion"}'
+        values: '3x20'
+      - series: 'up{job="agentic-rag",instance="disabled"}'
+        values: '1x20'
+      - series: 'rag_index_enabled{job="agentic-rag",instance="disabled",worker="vector"}'
+        values: '0x20'
+      - series: 'rag_index_backlog{job="agentic-rag",instance="disabled",worker="vector"}'
+        values: '3x20'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: RagIndexQueueStalled
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RagMetricsScrapeDown
+        exp_alerts:
+          - exp_labels: {job: agentic-rag, instance: offline, severity: warning}
+            exp_annotations:
+              summary: 'RAG metrics scrape failed: offline'
+              description: 'Prometheus could not scrape /metrics for 2m. Check the local backend, scrape target and token.'

@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { Catch, Controller, Get, HttpException, Logger, Module } from '@nestjs/common';
 import type { ArgumentsHost, ExceptionFilter } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { randomUUID } from 'node:crypto';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import express from 'express';
@@ -11,8 +12,9 @@ import { Conflict } from './database/knowledge-store.ts';
 import { AuthModule } from './auth/auth.module.ts';
 import { DocumentsModule } from './documents/documents.module.ts';
 import { KnowledgeModule } from './knowledge/knowledge.module.ts';
-import { RuntimeModule } from './runtime/runtime.module.ts';
+import { Runtime, RuntimeModule } from './runtime/runtime.module.ts';
 import type { ApiRequest, RuntimeOptions } from './runtime/runtime.module.ts';
+import { authorizedScrape, failureReason } from './runtime/observability.ts';
 
 @Controller()
 class HealthController {
@@ -38,7 +40,7 @@ class ApiExceptionFilter implements ExceptionFilter {
       response.status(status).json({ error: status === 404 && error.message.startsWith('Cannot ')
         ? '未找到页面或接口' : error.message });
     } else {
-      this.logger.error(error);
+      this.logger.error({ event: 'http.failed', requestId: request.requestId, reason: failureReason(error) });
       response.status(500).json({ error: '服务器处理失败' });
     }
   }
@@ -62,6 +64,8 @@ export async function createApplication(options: RuntimeOptions & { serveWeb?: b
     }
     if (request.path.startsWith('/api/')) {
       response.setHeader('Cache-Control', 'no-store');
+      (request as ApiRequest).requestId = randomUUID();
+      response.setHeader('X-Request-Id', (request as ApiRequest).requestId);
       const origin = request.get('Origin');
       if (origin && !['GET', 'HEAD'].includes(request.method) && origin !== `${request.protocol}://${host}`) {
         response.status(403).json({ error: '请求来源无效' });
@@ -74,6 +78,15 @@ export async function createApplication(options: RuntimeOptions & { serveWeb?: b
       });
     }
     next();
+  });
+  const { metricsToken, observability } = app.get(Runtime);
+  server.get('/metrics', (request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    if (!metricsToken) return response.status(404).end();
+    if (!authorizedScrape(metricsToken, request.get('Authorization'))) {
+      return response.status(401).setHeader('WWW-Authenticate', 'Bearer').end();
+    }
+    return response.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8').end(observability.render());
   });
   const parseJson = express.json({ limit: 4096 });
   app.use('/api', (request: Request, response: Response, next: NextFunction) => {

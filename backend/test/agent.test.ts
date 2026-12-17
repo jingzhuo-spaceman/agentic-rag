@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Source } from '../src/database/knowledge-store.ts';
 import { runAgent } from '../src/answers/agent.ts';
+import type { RetrievalIntent } from '../src/retrieval/intent.ts';
 
 const source: Source = { id: 'v2-1', library: 'engineering', title: 'Guide', section: 'E102 v2', text: 'Restart the index' };
 const initial = () => ({
@@ -44,6 +45,38 @@ test('agent limits rewrites and refuses to drop explicit constraints', async () 
     assert.equal(result.searches, 1);
     assert.equal(result.action, 'insufficient');
   }
+});
+
+test('both searches use the original intent without adding model calls', async () => {
+  const calls: { query: string; intent?: RetrievalIntent }[] = [];
+  const result = await runAgent({
+    ...initial(),
+    question: '为什么索引会出现故障？',
+    intentRouting: true,
+    captureFirstSearch: true,
+    search: async (query, _signal, intent) => {
+      calls.push({ query, intent });
+      return { ...await initial().search(), sources: calls.length === 1 ? [] : [source] };
+    },
+    decide: async ({ canRewrite }) => canRewrite ? { action: 'rewrite', query: '索引 E102 排障' } : initial().decide(),
+  });
+  assert.deepEqual(calls, [
+    { query: '为什么索引会出现故障？', intent: 'semantic' }, { query: '索引 E102 排障', intent: 'semantic' },
+  ]);
+  assert.equal(result.intent, 'semantic');
+  assert.equal(result.action, 'answered');
+  assert.equal(result.modelCalls, 2);
+  assert.deepEqual(result.firstSearch?.sources, []);
+  assert.deepEqual(result.sources, [source]);
+});
+
+test('model failure preserves the search and its intent for diagnostics', async () => {
+  const result = await runAgent({ ...initial(), intentRouting: true, captureFirstSearch: true,
+    decide: async () => { throw new Error('Model unavailable'); },
+  });
+  assert.equal(result.action, 'unavailable');
+  assert.equal(result.intent, 'exact');
+  assert.deepEqual(result.firstSearch?.sources, [source]);
 });
 
 test('agent requests clarification and checks both explicit versions', async () => {

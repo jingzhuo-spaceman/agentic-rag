@@ -1,0 +1,75 @@
+groups:
+  - name: agentic-rag
+    interval: 30s
+    rules:
+      - alert: RagModelTimeoutRateHigh
+        expr: |
+          (
+            sum by (job, instance, stage) (
+              increase(rag_answer_stage_errors_total{job="agentic-rag",stage=~"model_decide|model_generate",reason="timeout"}[15m])
+            )
+            / sum by (job, instance, stage) (
+              increase(rag_answer_stage_duration_seconds_count{job="agentic-rag",stage=~"model_decide|model_generate",outcome=~"succeeded|failed"}[15m])
+            ) > 0.05
+          )
+          and on (job, instance, stage)
+          sum by (job, instance, stage) (
+            increase(rag_answer_stage_duration_seconds_count{job="agentic-rag",stage=~"model_decide|model_generate",outcome=~"succeeded|failed"}[15m])
+          ) >= 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'High model timeout rate: {{ $labels.stage }} on {{ $labels.instance }}'
+          description: 'More than 5% of model stage completions timed out over 15m (at least 20 non-cancelled completions).'
+
+      - alert: RagModelFailureRateHigh
+        expr: |
+          (
+            sum by (job, instance, stage) (
+              increase(rag_answer_stage_duration_seconds_count{job="agentic-rag",stage=~"model_decide|model_generate",outcome="failed"}[15m])
+            )
+            / sum by (job, instance, stage) (
+              increase(rag_answer_stage_duration_seconds_count{job="agentic-rag",stage=~"model_decide|model_generate",outcome=~"succeeded|failed"}[15m])
+            ) > 0.10
+          )
+          and on (job, instance, stage)
+          sum by (job, instance, stage) (
+            increase(rag_answer_stage_duration_seconds_count{job="agentic-rag",stage=~"model_decide|model_generate",outcome=~"succeeded|failed"}[15m])
+          ) >= 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'High model failure rate: {{ $labels.stage }} on {{ $labels.instance }}'
+          description: 'More than 10% of model stage completions failed over 15m (at least 20 non-cancelled completions).'
+
+      - alert: RagIndexQueueStalled
+        expr: |
+          (
+            (rag_index_backlog{job="agentic-rag"} > 0)
+            and on (job, instance, worker)
+            (rag_index_backlog{job="agentic-rag"} offset 10m > 0)
+            and on (job, instance, worker)
+            (min_over_time(rag_index_backlog{job="agentic-rag"}[10m]) > 0)
+            and on (job, instance, worker)
+            (rag_index_enabled{job="agentic-rag"} == 1)
+            and on (job, instance)
+            (up{job="agentic-rag"} == 1)
+          )
+          unless on (job, instance, worker)
+          (max_over_time(rag_index_last_success_timestamp_seconds{job="agentic-rag"}[10m]) > time() - 600)
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Index queue stalled: {{ $labels.worker }} on {{ $labels.instance }}'
+          description: 'The enabled worker has had a nonempty backlog and no successful batch for 10m.'
+
+      - alert: RagMetricsScrapeDown
+        expr: up{job="agentic-rag"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'RAG metrics scrape failed: {{ $labels.instance }}'
+          description: 'Prometheus could not scrape /metrics for 2m. Check the local backend, scrape target and token.'

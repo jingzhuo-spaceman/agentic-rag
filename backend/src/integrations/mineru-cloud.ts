@@ -122,7 +122,7 @@ export async function parseMineru(input: {
   filePath: string;
   token: string;
   batchId: string | null;
-  saveBatchId: (id: string | null) => void;
+  saveBatchId: (id: string | null) => void | Promise<unknown>;
 }): Promise<{ state: 'pending' } | { state: 'complete'; markdown: string }> {
   try {
     if (!input.batchId) {
@@ -142,7 +142,7 @@ export async function parseMineru(input: {
       const data = await api('/file-urls/batch', input.token, { files: [{ name: basename(input.filePath) }], model_version: 'vlm' });
       if (typeof data.batch_id !== 'string' || !data.batch_id || !Array.isArray(data.file_urls) || data.file_urls.length !== 1) throw new Error();
       await request(externalUrl(data.file_urls[0]), { method: 'PUT', body: new Uint8Array(pdf) }, MAX_JSON);
-      input.saveBatchId(data.batch_id);
+      await input.saveBatchId(data.batch_id);
       return { state: 'pending' };
     }
     const data = await api(`/extract-results/batch/${encodeURIComponent(input.batchId)}`, input.token);
