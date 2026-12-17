@@ -1,117 +1,348 @@
+import { randomUUID } from 'node:crypto';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
-import type { codexAgentPlan, codexAnswer } from '../integrations/models.ts';
+import type { BaseCheckpointSaver } from '@langchain/langgraph';
+import type { ClarificationField, SearchRequest, codexAgentDecision, codexAnswer } from '../integrations/models.ts';
 import type { Source } from '../database/knowledge-store.ts';
+import { classifyIntent, type RetrievalIntent } from '../retrieval/intent.ts';
 import type { retrieve } from '../retrieval/retrieve.ts';
-import { errorCodes } from '../retrieval/keywords.ts';
+import { errorCodes, versions } from '../retrieval/keywords.ts';
+import { describes, maxTasks, matchesTask, remember, requiredTasks, resolveQuestion } from './agent-tasks.ts';
+import type { ConversationMemory, Task } from './agent-tasks.ts';
+import { enhancementHints, mergeRewrite, normalizeQuery, optionalLookup } from './query-enhancement.ts';
+import type { Rewrite } from './query-enhancement.ts';
+import { OperationalError } from '../runtime/observability.ts';
 
 type Retrieval = Awaited<ReturnType<typeof retrieve>>;
 type Answer = Awaited<ReturnType<typeof codexAnswer>>;
-type Route = 'assess' | 'search' | 'generate' | 'answered' | 'clarify' | 'insufficient' | 'unavailable';
-const State = Annotation.Root({
-  route: Annotation<Route>(),
-  searches: Annotation<number>(),
-});
+type Decision = Awaited<ReturnType<typeof codexAgentDecision>>;
+type Route = 'decide' | 'search' | 'verify' | 'answered' | 'clarify' | 'insufficient' | 'unavailable';
+export type AnswerProgress = { stage: 'searching' | 'deciding' | 'requerying' | 'generating'; attempt: number };
+const maxLookups = 5;
+const maxModelCalls = 3;
 
-function versions(text: string): string[] {
-  const matches = text.normalize('NFKC').matchAll(/\bv\s*(\d+(?:\.\d+)*)(?![\w.])|版本\s*(\d+(?:\.\d+)*)|第\s*(\d+(?:\.\d+)*)\s*版/gi);
-  return [...new Set(Array.from(matches, (match) => match[1] ?? match[2] ?? match[3]))];
+type AgentOptions = {
+  question: string;
+  search: (query: string, signal: AbortSignal, intent?: RetrievalIntent, vectorInput?: string) => Promise<Retrieval>;
+  decide: typeof codexAgentDecision;
+  authorize: (source: Source) => boolean | Promise<boolean>;
+  hasScope: () => boolean | Promise<boolean>;
+  signal: AbortSignal;
+  timeoutMs?: number;
+  intentRouting?: boolean;
+  captureFirstSearch?: boolean;
+  queryEnhancement?: boolean;
+  conversation?: { id: string; checkpointId?: string };
+  onProgress?: (stage: 'searching' | 'deciding' | 'requerying', attempt: number) => void;
+  onFailure?: (error: unknown, signal: AbortSignal) => void;
+};
+
+type Pending = { requests: readonly SearchRequest[]; rewrite?: Rewrite };
+type Turn = {
+  options: AgentOptions; signal: AbortSignal; question: string; pending: Pending;
+  attempted: Set<string>; lookups: number; searches: number; modelCalls: number; searchFailed: boolean;
+  matchedSources: Map<string, Set<string>>;
+  result?: Retrieval; firstSearch?: Retrieval; draft?: Extract<Decision, { action: 'answer' }>;
+  answer?: Answer; field?: ClarificationField; clarification?: string;
+};
+
+const State = Annotation.Root({
+  turnId: Annotation<string>(), memory: Annotation<ConversationMemory | undefined>(),
+  route: Annotation<Route>(), tasks: Annotation<Task[]>(), intent: Annotation<RetrievalIntent | undefined>(),
+});
+const Context = Annotation.Root({ turn: Annotation<Turn>() });
+
+function activeTurn(context?: typeof Context.State) {
+  if (!context?.turn) throw new Error('Agent turn context is missing');
+  return context.turn;
 }
 
 export function asEvidence(sources: readonly Source[]) {
   return sources.map((source, index) => ({ id: String(index + 1), text: `${source.section}\n${source.text}` }));
 }
 
-export async function runAgent(options: {
-  question: string;
-  search: (query: string, signal: AbortSignal) => Promise<Retrieval>;
-  assess: typeof codexAgentPlan;
-  answer: typeof codexAnswer;
-  authorize: (source: Source) => boolean | Promise<boolean>;
-  hasScope: () => boolean | Promise<boolean>;
-  signal: AbortSignal;
-  timeoutMs?: number;
-}) {
-  const { question, authorize, hasScope } = options;
-  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 45_000)]);
-  let query = question;
-  let result: Retrieval | undefined;
-  let answer: Answer | undefined;
-  let modelCalls = 0;
-  let searches = 0;
-  const questionCodes = errorCodes(question);
-  const questionVersions = versions(question);
+export async function authorizedSources(sources: readonly Source[], authorize: AgentOptions['authorize']) {
+  const allowed = await Promise.all(sources.map(authorize));
+  return sources.filter((_, i) => allowed[i]);
+}
 
-  async function authorizedSources(sources: Source[]) {
-    const allowed = await Promise.all(sources.map(authorize));
-    return sources.filter((_, index) => allowed[index]);
+const permitted = (turn: Turn, sources: readonly Source[]) => authorizedSources(sources, turn.options.authorize);
+
+function deduplicate(sources: Source[]) {
+  return [...new Map(sources.map((source) => [source.id, source])).values()];
+}
+
+function taskEvidence(tasks: readonly Task[], sources: readonly Source[], turn: Turn) {
+  const codes = errorCodes(turn.question);
+  const questionVersions = versions(turn.question);
+  return tasks.map((task) => {
+    const matches = turn.matchedSources.get(task.id);
+    return { id: task.id, target: task.target, evidenceIds: sources.flatMap((source, i) => {
+      const text = describes(source);
+      if (codes.length === 1 && !errorCodes(text).includes(codes[0])) return [];
+      if (questionVersions.length === 1 && !versions(text).includes(questionVersions[0])) return [];
+      return (matchesTask(task, text) || (task.kind === 'subtask' && matches?.has(source.id))) ? [String(i + 1)] : [];
+    }) };
+  });
+}
+
+function planSearch(requests: readonly SearchRequest[], tasks: readonly Task[], turn: Turn) {
+  const available = new Map(tasks.map((task) => [task.id, task]));
+  const unique = new Set(turn.attempted);
+  const validated: SearchRequest[] = [];
+  const questionCodes = errorCodes(turn.question);
+  const questionVersions = versions(turn.question);
+  const observed = (turn.result?.sources ?? []).map(describes).join('\n');
+  const observedCodes = new Set(questionCodes.length ? questionCodes : errorCodes(observed));
+  const observedVersions = new Set(questionVersions.length ? questionVersions : versions(observed));
+  if (!requests.length || requests.length > maxLookups - turn.lookups) return;
+  for (const { taskId, query: rawQuery, target } of requests) {
+    if (!/^[\w-]{1,32}$/.test(taskId) || typeof rawQuery !== 'string') return;
+    const query = rawQuery.trim();
+    const key = normalizeQuery(query);
+    if (!key || query.length > 500 || unique.has(key)) return;
+    let task = available.get(taskId);
+    if (!task) {
+      const label = typeof target === 'string' ? target.trim() : '';
+      if (available.size >= maxTasks || label.length < 2 || label.length > 80 ||
+          !normalizeQuery(turn.question).includes(normalizeQuery(label)) ||
+          [...available.values()].some(({ target: known }) => normalizeQuery(known) === normalizeQuery(label))) return;
+      task = { id: taskId, target: label, kind: 'subtask' };
+      available.set(taskId, task);
+    }
+    if (!matchesTask(task, query)) return;
+    const codes = errorCodes(query);
+    const queryVersions = versions(query);
+    if (codes.some((code) => !observedCodes.has(code)) || queryVersions.some((version) => !observedVersions.has(version)) ||
+        (questionCodes.length === 1 && !codes.includes(questionCodes[0])) ||
+        (questionVersions.length === 1 && !queryVersions.includes(questionVersions[0]))) return;
+    unique.add(key);
+    validated.push({ taskId, query });
   }
+  return { requests: validated, tasks: [...available.values()] };
+}
 
-  async function currentSources() {
-    return authorizedSources(result?.sources ?? []);
-  }
+const clarifications: Record<ClarificationField, string> = {
+  product: '请补充要查询的产品名称。', version: '请补充要查询的版本号。', category: '请补充要查询的具体类别。',
+  referent: '请补充要查询的具体对象，例如假期类型、产品名称或版本号。',
+};
 
-  const graph = new StateGraph(State)
-    .addNode('search', async () => {
-      signal.throwIfAborted();
-      if (!await hasScope()) return { route: 'insufficient' as const };
-      searches++;
-      const next = await options.search(query, signal);
-      const previous = await currentSources();
-      const candidates = await authorizedSources(next.sources);
-      const merged = new Map<string, Source>();
-      for (let i = 0; i < Math.max(candidates.length, previous.length); i++) {
-        if (candidates[i]) merged.set(candidates[i].id, candidates[i]);
-        if (previous[i]) merged.set(previous[i].id, previous[i]);
+export function createAgent(checkpointer?: BaseCheckpointSaver) {
+  const graph = new StateGraph(State, Context)
+    .addNode('prepare_turn', (state, runtime) => {
+      const turn = activeTurn(runtime.context);
+      turn.signal.throwIfAborted();
+      const question = resolveQuestion(turn.options.question, state.memory);
+      if (!question) {
+        turn.field = 'referent';
+        return { route: 'clarify' as const, tasks: [], intent: undefined };
       }
-      result = { ...next, sources: [...merged.values()].slice(0, 5) };
-      return { searches, route: 'assess' as const };
+      turn.question = question;
+      const tasks = requiredTasks(question);
+      if (tasks.length > maxTasks) {
+        turn.field = 'referent';
+        turn.clarification = '一次请比较不超过三项，可指定更小的范围。';
+        return { route: 'clarify' as const, tasks: [], intent: undefined };
+      }
+      turn.pending = { requests: [{ taskId: '', query: question }] };
+      return { route: 'search' as const, tasks, intent: turn.options.intentRouting ? classifyIntent(question) : undefined };
     })
-    .addNode('assess', async (state) => {
+    .addNode('search_knowledge', async (state, runtime) => {
+      const turn = activeTurn(runtime.context);
+      const { signal, options } = turn;
       signal.throwIfAborted();
-      if (!await hasScope()) return { route: 'insufficient' as const };
-      const sources = await currentSources();
-      modelCalls++;
-      const plan = await options.assess({ question, evidence: asEvidence(sources), canRewrite: state.searches === 1 }, signal);
-      if (plan.action === 'clarify') return { route: 'clarify' as const };
-      if (plan.action === 'answer' && sources.length) {
-        const evidenceVersions = new Set(sources.flatMap((s) => versions(`${s.title}\n${s.section}\n${s.text}`)));
-        if (questionVersions.length < 2 || questionVersions.every((version) => evidenceVersions.has(version))) {
-          return { route: 'generate' as const };
+      if (!await options.hasScope()) return { route: 'insufficient' as const };
+      const { requests, rewrite } = turn.pending;
+      const intent = state.intent;
+      turn.searches++;
+      options.onProgress?.(turn.searches === 1 ? 'searching' : 'requerying', turn.searches);
+      const lookup = (query: string, searchSignal: AbortSignal, vectorInput?: string) => {
+        searchSignal.throwIfAborted();
+        turn.lookups++;
+        turn.attempted.add(normalizeQuery(vectorInput ?? query));
+        return options.search(query, searchSignal, intent, vectorInput);
+      };
+      const previous = turn.result?.sources ?? [];
+      const successes: Retrieval[] = [];
+      for (let i = 0; i < requests.length; i += 2) {
+        if (!await options.hasScope()) return { route: 'insufficient' as const };
+        const found = await Promise.allSettled(requests.slice(i, i + 2).map(async ({ taskId, query }) => {
+          const result = await lookup(query, signal);
+          const sources = await permitted(turn, result.sources);
+          if (taskId) {
+            const matched = turn.matchedSources.get(taskId) ?? new Set<string>();
+            for (const source of sources) matched.add(source.id);
+            turn.matchedSources.set(taskId, matched);
+          }
+          return { ...result, sources };
+        }));
+        signal.throwIfAborted();
+        for (const entry of found) {
+          if (entry.status === 'fulfilled') successes.push(entry.value);
+          else turn.searchFailed = true;
         }
       }
-      const candidate = plan.query.trim();
-      if (plan.action === 'rewrite' && state.searches === 1 && candidate.length > 0 && candidate.length <= 500 &&
-          candidate.normalize('NFKC').toLowerCase() !== question.trim().normalize('NFKC').toLowerCase() &&
-          questionCodes.every((code) => errorCodes(candidate).includes(code)) &&
-          questionVersions.every((version) => versions(candidate).includes(version))) {
-        query = candidate;
-        return { route: 'search' as const };
+      if (!successes.length) return { route: 'unavailable' as const };
+      const primary = successes[0].retrieval;
+      const requestedVersions = versions(turn.question);
+      const direct = successes.flatMap(({ sources }) => sources).filter((source) => {
+        if (requestedVersions.length !== 1) return true;
+        const labels = versions(describes(source));
+        return !labels.length || labels.includes(requestedVersions[0]);
+      });
+      if (options.captureFirstSearch && turn.searches === 1) turn.firstSearch = { retrieval: primary, sources: direct };
+      let sources: Source[];
+      if (rewrite) {
+        let extra: Source[][] = [];
+        if (options.queryEnhancement && !errorCodes(turn.question).length && !versions(turn.question).length) {
+          const hints = enhancementHints({ question: turn.question, rewrite, previousQueries: turn.attempted,
+            allowHyde: turn.result?.retrieval.mode === 'hybrid' && !turn.result.retrieval.degraded });
+          const run = [
+            ...(hints.stepBack ? [{ query: hints.stepBack }] : []),
+            ...(hints.hyde ? [{ query: turn.question, vectorInput: hints.hyde }] : []),
+          ].slice(0, maxLookups - turn.lookups);
+          if (!await options.hasScope()) return { route: 'insufficient' as const };
+          const results = await Promise.all(run.map(({ query, vectorInput }: { query: string; vectorInput?: string }) =>
+            optionalLookup(signal, (optionalSignal) => lookup(query, optionalSignal, vectorInput))));
+          extra = await Promise.all(results.map((result) => permitted(turn, result?.sources ?? [])));
+        }
+        sources = mergeRewrite(direct, previous, extra);
+      } else {
+        sources = deduplicate([...previous, ...direct]).slice(0, 5 * maxLookups);
       }
-      return { route: 'insufficient' as const };
+      turn.result = { sources, retrieval: { ...primary, degraded: successes.some(({ retrieval }) => retrieval.degraded) } };
+      return { route: 'decide' as const };
     })
-    .addNode('generate', async () => {
+    .addNode('decide', async (state, runtime) => {
+      const turn = activeTurn(runtime.context);
+      const { options, signal, question } = turn;
       signal.throwIfAborted();
-      const sources = await currentSources();
-      if (!sources.length || sources.length !== result?.sources.length) return { route: 'insufficient' as const };
-      modelCalls++;
-      answer = await options.answer(question, asEvidence(sources), signal);
-      return { route: answer.citations.length ? 'answered' as const : 'insufficient' as const };
+      if (!await options.hasScope()) return { route: 'insufficient' as const };
+      const sources = await permitted(turn, turn.result?.sources ?? []);
+      if (sources.length !== (turn.result?.sources.length ?? 0)) return { route: 'insufficient' as const };
+      const searchBudget = !turn.pending.rewrite && turn.modelCalls + 1 < maxModelCalls ? maxLookups - turn.lookups : 0;
+      const canRewrite = turn.searches === 1 && searchBudget > 0;
+      const retrieval = turn.result?.retrieval;
+      const constrained = errorCodes(question).length || versions(question).length;
+      const queryEnhancement = canRewrite && options.queryEnhancement && !constrained
+        ? { hyde: retrieval?.mode === 'hybrid' && !retrieval.degraded } : undefined;
+      turn.modelCalls++;
+      options.onProgress?.('deciding', turn.modelCalls);
+      const decision = await options.decide({ question, evidence: asEvidence(sources), canRewrite, searchBudget,
+        tasks: taskEvidence(state.tasks, sources, turn), queryEnhancement }, signal);
+      signal.throwIfAborted();
+      if (decision.action === 'clarify') {
+        turn.field = decision.field ?? 'referent';
+        return { route: 'clarify' as const };
+      }
+      if (decision.action === 'answer') {
+        turn.draft = decision;
+        return { route: 'verify' as const };
+      }
+      if (decision.action === 'search' && searchBudget) {
+        const next = planSearch(decision.requests, state.tasks, turn);
+        if (next) {
+          turn.pending = next;
+          return { route: 'search' as const, tasks: next.tasks };
+        }
+      }
+      if (decision.action === 'rewrite' && canRewrite) {
+        const query = decision.query.trim();
+        if (query && query.length <= 500 && !turn.attempted.has(normalizeQuery(query)) &&
+            errorCodes(question).every((code) => errorCodes(query).includes(code)) &&
+            versions(question).every((version) => versions(query).includes(version))) {
+          turn.pending = { requests: [{ taskId: '', query }], rewrite: { ...decision, query } };
+          return { route: 'search' as const };
+        }
+      }
+      return { route: turn.searchFailed ? 'unavailable' as const : 'insufficient' as const };
     })
-    .addEdge(START, 'search')
-    .addConditionalEdges('search', (state) => state.route === 'assess' ? 'assess' : END, ['assess', END])
-    .addConditionalEdges('assess', (state) => {
-      if (state.route === 'search' || state.route === 'generate') return state.route;
+    .addNode('verify_answer', async (state, runtime) => {
+      const turn = activeTurn(runtime.context);
+      turn.signal.throwIfAborted();
+      const draft = turn.draft;
+      const sources = turn.result?.sources ?? [];
+      const cites = new Set(draft?.citations ?? []);
+      const validIds = new Set(asEvidence(sources).map(({ id }) => id));
+      const evidence = taskEvidence(state.tasks, sources, turn);
+      const explicitVersions = versions(turn.question);
+      const citedVersions = sources.flatMap((source, i) => cites.has(String(i + 1)) ? versions(describes(source)) : []);
+      const hasVersions = explicitVersions.every((version) => citedVersions.includes(version));
+      const coverage = new Map(draft?.coverage?.map((item) => [item.taskId, item.sourceIds]));
+      const hasCoverage = evidence.every(({ id, evidenceIds }) => {
+        const ids = coverage.get(id);
+        return ids?.length && ids.every((sourceId) => cites.has(sourceId) && evidenceIds.includes(sourceId));
+      });
+      if (!draft?.answer.trim() || !cites.size || ![...cites].every((id) => validIds.has(id)) || !hasCoverage || !hasVersions ||
+          !await turn.options.hasScope() || (await permitted(turn, sources)).length !== sources.length) {
+        return { route: turn.searchFailed ? 'unavailable' as const : 'insufficient' as const };
+      }
+      turn.answer = { answer: draft.answer, citations: draft.citations };
+      return { route: 'answered' as const };
+    })
+    .addNode('complete', (state, runtime) => {
+      const turn = activeTurn(runtime.context);
+      turn.signal.throwIfAborted();
+      return { memory: remember(turn.question, state.route === 'clarify' ? turn.field : undefined) };
+    })
+    .addEdge(START, 'prepare_turn')
+    .addConditionalEdges('prepare_turn', (state) => state.route === 'search' ? 'search_knowledge' : 'complete', ['search_knowledge', 'complete'])
+    .addConditionalEdges('search_knowledge', (state) => state.route === 'decide' ? 'decide' : END, ['decide', END])
+    .addConditionalEdges('decide', (state) => {
+      if (state.route === 'search') return 'search_knowledge';
+      if (state.route === 'verify') return 'verify_answer';
+      if (state.route === 'clarify') return 'complete';
       return END;
-    }, ['search', 'generate', END])
-    .addEdge('generate', END)
-    .compile();
+    }, ['search_knowledge', 'verify_answer', 'complete', END])
+    .addConditionalEdges('verify_answer', (state) => state.route === 'answered' ? 'complete' : END, ['complete', END])
+    .addEdge('complete', END)
+    .compile({ checkpointer });
 
-  let action: Route;
-  try {
-    ({ route: action } = await graph.invoke({ searches: 0, route: 'search' }, { recursionLimit: 8 }));
-  } catch (error) {
-    if (options.signal.aborted) throw error;
-    action = 'unavailable';
-  }
-  return { action, sources: result?.sources ?? [], retrieval: result?.retrieval, answer, searches, modelCalls };
+  return async function run(options: AgentOptions) {
+    const signal = AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 45_000)]);
+    const turn: Turn = { options, signal, question: options.question, pending: { requests: [] }, attempted: new Set(),
+      lookups: 0, searches: 0, modelCalls: 0, searchFailed: false, matchedSources: new Map() };
+    const thread = options.conversation;
+    const turnId = randomUUID();
+    const checkpoint = { configurable: thread ? { thread_id: thread.id, checkpoint_id: thread.checkpointId } : undefined };
+    const config = { ...checkpoint, context: { turn }, recursionLimit: 14, signal, durability: 'sync' as const };
+    let action: Route = 'unavailable';
+    let intent: RetrievalIntent | undefined;
+    let tasks: Task[] = [];
+    let checkpointId: string | undefined;
+    try {
+      if (thread?.checkpointId) {
+        const snapshot = await graph.getState(checkpoint);
+        if (snapshot.config.configurable?.checkpoint_id !== thread.checkpointId || snapshot.next.length || !snapshot.values.memory) {
+          throw new Error('Committed conversation checkpoint is unavailable');
+        }
+      }
+      ({ route: action, intent, tasks } = await graph.invoke({ turnId }, config));
+      signal.throwIfAborted();
+      if (action === 'unavailable') options.onFailure?.(new OperationalError('unavailable', 'Agent search unavailable'), signal);
+      if (thread && (action === 'answered' || action === 'clarify')) {
+        const snapshot = await graph.getState({ configurable: { thread_id: thread.id } });
+        if (snapshot.values.turnId !== turnId || snapshot.next.length || snapshot.values.route !== action) {
+          throw new Error('Conversation turn is not complete');
+        }
+        checkpointId = snapshot.config.configurable?.checkpoint_id;
+        if (!checkpointId) throw new Error('Conversation checkpoint is unavailable');
+      }
+    } catch (error) {
+      if (options.signal.aborted) throw options.signal.reason;
+      options.onFailure?.(error, signal);
+      action = 'unavailable';
+      intent ??= options.intentRouting ? classifyIntent(turn.question) : undefined;
+      checkpointId = undefined;
+    }
+    const sources = turn.result?.sources ?? [];
+    const coverage = new Map(turn.draft?.coverage?.map((item) => [item.taskId, item.sourceIds]));
+    const missing = action === 'insufficient' ? taskEvidence(tasks, sources, turn)
+      .filter(({ id, evidenceIds }) => !coverage.get(id)?.some((sourceId) => evidenceIds.includes(sourceId)))
+      .map(({ target }) => target) : [];
+    return { action, intent, firstSearch: turn.firstSearch, sources, retrieval: turn.result?.retrieval,
+      answer: action === 'answered' ? turn.answer : undefined, searches: turn.searches, modelCalls: turn.modelCalls,
+      checkpointId, missing, clarification: turn.clarification ?? (turn.field && clarifications[turn.field]) };
+  };
 }
+
+export const runAgent = createAgent();

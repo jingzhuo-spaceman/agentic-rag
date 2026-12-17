@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Conflict, KnowledgeStore } from '../src/database/knowledge-store.ts';
+import { createPool } from '../src/database/postgres.ts';
 import { testDatabase } from './postgres-test.ts';
 
 test('deduplicates concurrent uploads and enforces a single current version', async (t) => {
@@ -43,4 +44,28 @@ test('deduplicates concurrent uploads and enforces a single current version', as
   assert.ok(version);
   await store.withdraw(version.documentId);
   assert.deepEqual(await store.sources('reader', [source.id]), []);
+});
+
+test('opening an existing PostgreSQL database expands its document format check without losing versions', async (t) => {
+  const options = await testDatabase(t);
+  const dataDir = await mkdtemp(join(tmpdir(), 'rag-postgres-formats-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const pool = createPool(options.connectionString, options.schema);
+  t.after(() => pool.end());
+  let store = await KnowledgeStore.open(dataDir, options);
+  t.after(() => store.close());
+  await pool.query(`ALTER TABLE versions DROP CONSTRAINT versions_format_check,
+    ADD CONSTRAINT versions_format_check CHECK (format IN ('md', 'pdf'))`);
+  const markdown = await store.upload({ library: 'general', key: 'manual', title: 'Manual',
+    filename: 'manual.md', format: 'md', bytes: Buffer.from('Existing content') });
+  await store.close();
+
+  store = await KnowledgeStore.open(dataDir, options);
+  assert.equal((await store.version(markdown.id))?.format, 'md');
+  const office = await store.upload({ library: 'general', key: 'manual', title: 'Manual',
+    filename: 'manual.docx', format: 'docx', bytes: Buffer.from('Synthetic office bytes') });
+  await store.close();
+
+  store = await KnowledgeStore.open(dataDir, options);
+  assert.equal((await store.version(office.id))?.format, 'docx');
 });

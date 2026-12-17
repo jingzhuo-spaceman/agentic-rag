@@ -26,6 +26,8 @@ export const dev = [
   answerable('dev-08', '入组第一天做什么？', 'general', onboard, '入组第一天', ['演练伙伴']),
   answerable('dev-09', '如何预约会议室？', 'general', room, '预约', ['云朵']),
   answerable('dev-10', '如何提交练习报销？', 'general', expense, '如何提交练习报销？', ['练习凭证']),
+  answerable('dev-11', '演练数据弄丢后，应该在哪里还原副本？', 'engineering', b, '恢复演练', ['隔离']),
+  answerable('dev-12', '虚构团队休息时间的申请规则是什么，入组多久才有资格？', 'general', leave, '适用与额度', ['六个月']),
 ];
 
 export const acceptance = [
@@ -59,4 +61,15 @@ export const acceptance = [
   permission('acc-28', '演练数据备份怎样创建快照？', b),
   permission('acc-29', '告警重复出现怎么办？', a),
   permission('acc-30', '如何申请演示环境访问？', access),
+];
+
+export const routingDev = [
+  answerable('route-dev-01', '如何理解恢复演练？试验数据会在哪里还原？', 'engineering', b, '恢复演练', ['隔离']),
+  answerable('route-dev-02', '申请访问和结束访问分别需要登记什么日期？', 'engineering', access, '申请访问', ['访问结束日期', '关闭时间']),
+];
+
+export const routingAcceptance = [
+  answerable('route-acc-01', '演示团队的带薪休假资格是什么意思？新同事何时达到门槛？', 'general', leave, '适用与额度', ['六个月']),
+  answerable('route-acc-02', '报销第一次提交与被退回后重交有何区别？', 'general', expense, '被退回后怎么办？', ['练习凭证', '重新提交']),
+  missing('route-acc-03', '比较年假申请办法 v1 和 v2 的额度和申请期限。'),
 ];

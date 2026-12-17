@@ -1,20 +1,34 @@
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { mkdtemp, open, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, open, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { imageFormats, type ParsedDocumentFormat } from '../documents/formats.ts';
 
 const TIMEOUT = 15 * 60_000;
 const MAX_OUTPUT = 1024 * 1024;
 const MAX_MARKDOWN = 16 * 1024 * 1024;
 
-export async function parseLocalMineru(filePath: string, executable = join(homedir(), '.local/bin/mineru-kit')): Promise<string> {
+export async function parseLocalMineru(filePath: string, executable = join(homedir(), '.local/bin/mineru-kit'),
+  format: ParsedDocumentFormat = 'pdf'): Promise<string> {
   let dir: string | undefined;
   try {
     dir = await mkdtemp(join(tmpdir(), 'mineru-local-'));
+    let input = resolve(filePath);
+    if (format !== 'pdf') {
+      // Native parsers can resolve relative resources alongside the input file.
+      const inputDir = join(dir, 'input');
+      await mkdir(inputDir);
+      input = join(inputDir, `source.${format}`);
+      await copyFile(filePath, input);
+    }
     const output = join(dir, 'result.md');
+    const isImage = imageFormats.some((imageFormat) => imageFormat === format);
+    const tier = format === 'pdf' ? 'standard' : isImage ? 'basic' : 'flash';
+    const args = ['parse', input, '-o', output, '--tier', tier];
+    if (isImage) args.push('--ocr-mode', 'ocr');
     await new Promise<void>((resolvePromise, reject) => {
-      const child = spawn(executable, ['parse', resolve(filePath), '-o', output, '--tier', 'standard'], {
+      const child = spawn(executable, args, {
         env: { ...process.env, MINERU_MODEL_SOURCE: 'local' },
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],

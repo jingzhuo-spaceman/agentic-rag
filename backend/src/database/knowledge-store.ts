@@ -4,10 +4,11 @@ import { resolve } from 'node:path';
 import type { Pool, PoolClient } from 'pg';
 import { errorCodes, ftsMatch, words } from '../retrieval/keywords.ts';
 import type { Section } from '../documents/markdown.ts';
+import type { DocumentFormat } from '../documents/formats.ts';
 import { createPool, transaction } from './postgres.ts';
 import { schema } from './schema.ts';
 
-type DocumentFormat = 'md' | 'pdf';
+type Backlog = { pending: number; oldestTimestampMs: number | null };
 type Role = 'reader' | 'admin';
 type State = 'queued' | 'processing' | 'ready' | 'published' | 'superseded' | 'failed';
 type Document = { id: string; key: string; title: string; library: string; withdrawn: number; currentVersionId: string | null };
@@ -205,6 +206,12 @@ export class KnowledgeStore {
     });
   }
 
+  async ingestionBacklog() {
+    return (await this.db.query<Backlog>(`SELECT count(*)::float8 pending, min(v.created_at)::float8 "oldestTimestampMs"
+      FROM versions v JOIN documents d ON d.id=v.document_id
+      WHERE d.withdrawn=0 AND v.state IN ('queued','processing')`)).rows[0];
+  }
+
   filePath(job: Version) { return resolve(this.originals, job.storageName); }
 
   async localPdf(id: string) {
@@ -316,6 +323,21 @@ export class KnowledgeStore {
       JOIN documents d ON d.current_version_id=c.version_id
       LEFT JOIN vector_progress p ON p.index_id=$1 AND p.chunk_id=c.id
       WHERE d.withdrawn=0 AND p.chunk_id IS NULL ORDER BY c.version_id,c.position LIMIT 8`, [indexId])).rows;
+  }
+
+  async vectorBacklog(indexId?: string) {
+    // Without an index identity, only count chunks with no progress in any index.
+    return (await this.db.query<Backlog>(`SELECT count(*)::float8 pending, min(v.created_at)::float8 "oldestTimestampMs" FROM documents d
+      JOIN versions v ON v.id=d.current_version_id JOIN chunks c ON c.version_id=v.id
+      WHERE d.withdrawn=0 AND NOT EXISTS (SELECT 1 FROM vector_progress p WHERE p.chunk_id=c.id
+        AND ($1::text IS NULL OR p.index_id=$1))`, [indexId ?? null])).rows[0];
+  }
+
+  async currentVectorItemCount(ids: readonly string[]) {
+    const { rows: [{ items }] } = await this.db.query<{ items: number }>(`SELECT count(*)::float8 items FROM chunks c
+      JOIN documents d ON d.current_version_id=c.version_id
+      WHERE d.withdrawn=0 AND c.id=ANY($1::text[])`, [ids]);
+    return items;
   }
 
   async markVectors(indexId: string, ids: readonly string[]) {

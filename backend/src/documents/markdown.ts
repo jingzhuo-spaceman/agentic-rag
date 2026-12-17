@@ -1,12 +1,13 @@
 export type Section = { section: string; text: string };
 
-export function markdownSections(markdown: string): Section[] {
+export function markdownSections(markdown: string, { includeHeadingOnly = false } = {}): Section[] {
   const sections: Section[] = [];
   const headings: string[] = [];
   let body: string[] = [];
   let fence: string | undefined;
-  function flush() {
-    const text = [...body.join('\n').trim()];
+  function flush(nextHeadingLevel = 0) {
+    const headingOnlyText = includeHeadingOnly && nextHeadingLevel <= headings.length ? headings.at(-1)?.trim() : undefined;
+    const text = [...(body.join('\n').trim() || headingOnlyText || '')];
     body = [];
     let start = 0;
     while (start < text.length) {
@@ -29,7 +30,7 @@ export function markdownSections(markdown: string): Section[] {
              line.trim() === marker[1]) fence = undefined;
     const heading = !fence && line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*#*\s*$/);
     if (heading) {
-      flush();
+      flush(heading[1].length);
       headings.length = heading[1].length;
       headings[heading[1].length - 1] = heading[2];
     } else {

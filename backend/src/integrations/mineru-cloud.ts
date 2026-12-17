@@ -122,7 +122,7 @@ export async function parseMineru(input: {
   filePath: string;
   token: string;
   batchId: string | null;
-  saveBatchId: (id: string | null) => void | Promise<void>;
+  saveBatchId: (id: string | null) => void | Promise<unknown>;
 }): Promise<{ state: 'pending' } | { state: 'complete'; markdown: string }> {
   try {
     if (!input.batchId) {

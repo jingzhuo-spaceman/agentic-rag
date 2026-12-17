@@ -12,7 +12,7 @@
 
 ## 本机启动
 
-所有命令从项目根目录运行。需要 Node.js 24 和 PostgreSQL。先创建应用数据库，在 `.env` 中设置 `DATABASE_URL`（格式见 [环境变量示例](.env.example)）。连接账号需要在目标 schema 中建表的权限；后端首次启动时会初始化表。
+所有命令从项目根目录运行。需要 Node.js 24 和 PostgreSQL。先创建应用数据库，并在 `.env` 中设置 `DATABASE_URL`（格式见 [环境变量示例](.env.example)）。连接账号需要在目标 schema 中建表的权限；后端首次启动时会初始化表。
 
 ```sh
 npm ci
@@ -31,7 +31,7 @@ npm start
 
 管理员可邀请成员并发布、更新或下架文档。通过 `POST /api/manage/libraries/:library/access` 授权或撤销已有成员的读取权限，请求体为 `{"username":"engineer","enabled":false}`。现有会话在下一次请求时使用最新权限。
 
-从 SQLite 升级时，先停止旧后端，将 `DATA_DIR` 指向原数据目录、`DATABASE_URL` 指向空的 PostgreSQL 数据库，然后执行 `npm run db:migrate:sqlite`，再启动新后端。不要先运行 `seed:demo`。导入会保留账号、权限、会话、文档版本和向量索引进度，并重建关键词索引。旧 `p1.sqlite`、`originals/` 原件和 Chroma 数据不需要移动或修改。
+已有 SQLite 数据时，先停止旧后端，再设置 `DATA_DIR` 指向原数据目录、`DATABASE_URL` 指向空的 PostgreSQL 数据库，执行 `npm run db:migrate:sqlite`，然后启动新后端。导入会保留账号、权限、会话、文档版本和向量索引进度，并重建关键词索引；不要先运行 `seed:demo`。旧 `p1.sqlite` 不会被修改，原始文件仍由同一目录下的 `originals/` 提供，Chroma 无需迁移。
 
 ## 模型与文档解析
 
@@ -43,9 +43,23 @@ python3 -m venv .venv
 .venv/bin/chroma run --host 127.0.0.1 --port 8000 --path .data/chroma
 ```
 
-在本机 `.env` 中设置 `LLM_PROVIDER=codex` 启用问答。设置 `AGENT_ENABLED=1` 后，可在问答页手动开启 Agent。Agent 最多改写并重检一次。模型服务只接收允许发送的资料，配置项见 [环境变量示例](.env.example)。
+在本机 `.env` 中设置 `LLM_PROVIDER=codex` 启用基础问答。设置 `AGENT_ENABLED=1` 并重启后端可启用 Agent。Agent 先检索再判断：资料充分时直接回答；复杂问题按必答项调用 `search_knowledge` 补查，每项都须有有效引用。每轮最多 3 次模型调用、5 次实际检索（含首查和可选增强），默认总预算 45 秒，可用 `AGENT_TIMEOUT_MS` 调整。普通的单查询改写仍最多重检一次。配置项见 [环境变量示例](.env.example)。
 
-PDF 默认使用本机 `~/.local/bin/mineru-kit` 的 Standard 模型，可用 `MINERU_BIN` 指定路径。云端模式需要 `MINERU_PROVIDER=cloud`、`MINERU_TOKEN` 和 `unzip`，上传时须确认允许外部处理。已标记仅本机处理的 PDF 继续使用本机解析。
+Agent 会话与 LangGraph checkpoint 默认写入 `DATABASE_URL` 对应的 PostgreSQL；可用 `AGENT_CHECKPOINT_DATABASE_URL` 单独指定连接。启用时后端初始化会话及 checkpoint 表，连接账号须有建表权限。问答页可直接追问或新建会话；API 客户端可以把回答或澄清事件中的 `conversationId` 传给下一次请求，包括后端重启后。会话绑定账号和所选知识库，换库须开新会话；追问会重新检索，不将旧回答或原文存入 checkpoint。取消、超时和失败不推进会话。
+
+设置 `AGENT_INTENT_ROUTING=1` 可为 Agent 开启两层路由：首次检索前识别精确查询、比较、语义解释或默认查询，在混合检索中按意图选择 BM25/向量权重和候选数；检索后仍由模型按证据决定回答、改写或拒答。改写重检沿用原意图，不增加模型调用。普通问答和 `/api/search` 不使用这套策略。向量检索不可用时不进行加权融合。`AGENT_RETRIEVAL_EVAL=1` 仅用于评测，详见 [评测说明](eval/README.md)。
+
+设置 `AGENT_QUERY_ENHANCEMENT=1` 可在 Agent 的改写重检中试用 Step-Back 和 HyDE，不增加模型调用次数。Step-Back 补查相关通用规则；HyDE 仅在首轮向量检索未降级时使用，假设文档只用于向量检索，不作为证据。明确包含故障码或版本的查询仍只做改写。默认关闭此开关。
+
+可直接上传 UTF-8 Markdown、PDF、Word（`.doc`、`.docx`）、PPT（`.ppt`、`.pptx`）、Excel（`.xls`、`.xlsx`）、静态 HTML（`.html`、`.htm`、`.shtml`）和常见图片（`.png`、`.jpg`、`.jpeg`、`.webp`、`.gif`、`.bmp`、`.tiff`、`.jp2`）。文件大小上限为 10 MB。
+
+Office 和 HTML 使用本机 MinerU 4.x 的 Flash 档位，图片使用 Basic OCR。解析输出统一转成 Markdown 后分块。默认执行 `~/.local/bin/mineru-kit`，可用 `MINERU_BIN` 指定路径。PDF 默认由本机 MinerU 的 Standard 档位解析。PDF 云端模式需要 `MINERU_PROVIDER=cloud`、`MINERU_TOKEN` 和 `unzip`，上传时须确认允许外部处理。已标记仅本机处理的 PDF 继续受本机处理限制。
+
+## 流式问答与监控
+
+问答页使用 `POST /api/answers/stream`：先返回检索、判断和重检进度，再发送通过权限和引用检查的完整结果，不逐字输出。`POST /api/answers` 继续支持一次性 JSON 响应；两种接口的 `conversationId` 都是可选字段。网络中途断开不会自动重发。排障时可用响应头 `X-Request-Id` 查找问答日志。
+
+设置 `METRICS_TOKEN` 后，可在本机用 Bearer 凭据抓取 `GET /metrics`。监控覆盖问答与首个进度事件延迟、模型失败、检索降级、文档解析和向量索引积压。抓取配置、告警规则和 Grafana 查询见[运维说明](docs/monitoring/README.md)。
 
 ## 验证与评测
 

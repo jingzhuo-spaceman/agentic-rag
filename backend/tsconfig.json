@@ -9,5 +9,5 @@
     "outDir": "dist",
     "types": ["node", "express", "multer"]
   },
-  "include": ["src/**/*.ts", "test/api.e2e.ts"]
+  "include": ["src/**/*.ts", "test/*.e2e.ts"]
 }

@@ -7,6 +7,7 @@ import { createApplication } from '../src/application.ts';
 import type { RuntimeOptions } from '../src/runtime/runtime.module.ts';
 import { KnowledgeStore } from '../src/database/knowledge-store.ts';
 import { createWorker } from '../src/documents/ingestion-worker.ts';
+import { documentFormats } from '../src/documents/formats.ts';
 import { testDatabase } from './postgres-test.ts';
 
 const password = 'test-password-123';
@@ -15,10 +16,10 @@ async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'rag-p1-test-'));
   const database = await testDatabase(t);
   let store = await KnowledgeStore.open(dir, database);
-  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
   await store.createUser('admin', password, { general: 'admin', engineering: 'admin' });
   await store.createUser('reader', password, { general: 'reader' });
   await store.createUser('engineer', password, { general: 'reader', engineering: 'reader' });
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
   return {
     get store() { return store; },
     async reopen() { await store.close(); store = await KnowledgeStore.open(dir, database); return store; },
@@ -166,6 +167,87 @@ test('failed update and retry preserve the active version', async (t) => {
   assert.deepEqual(await search(app, engineer, 'E103'), []);
 });
 
+test('direct uploads use local parsing even when PDF uses the cloud', async (t) => {
+  const { store } = await fixture(t);
+  const app = await startApp(t, store);
+  const admin = await login(app, 'admin');
+  const engineer = await login(app, 'engineer');
+  assert.equal((await upload(app, admin, '<svg/>', 'diagram.svg')).status, 400);
+
+  const routed: string[] = [];
+  const worker = createWorker(store, 'test-token', async () => {
+    routed.push('cloud-pdf');
+    return { state: 'complete', markdown: '# Cloud\nCloud PDF contents' };
+  }, async (path, format) => {
+    assert.ok(path.endsWith(`.${format}`));
+    routed.push(format);
+    if (format === 'pptx') return '## Title-only slide E202\n## Second slide E203';
+    return '# Guide\n## Import\nNative import code E201';
+  }, 'cloud');
+  const nativeFormats = documentFormats.filter((format) => format !== 'md' && format !== 'pdf');
+  let importedId = '';
+  for (const format of nativeFormats) {
+    const file = `原文件.${format.toUpperCase()}`;
+    const response = await upload(app, admin, 'same fixture bytes', file);
+    assert.equal(response.status, 202, file);
+    const { id } = await response.json();
+    assert.equal((await store.version(id))?.filename, file);
+    assert.equal((await store.version(id))?.format, format);
+    assert.equal(await worker.tick(), true);
+    assert.equal((await store.version(id))?.state, 'ready');
+    if (format === 'pptx') {
+      assert.deepEqual((await store.preview(id)).map(({ text }) => text), ['Title-only slide E202', 'Second slide E203']);
+    }
+    importedId = id;
+  }
+  const preview = await request(app, admin, `/api/manage/versions/${importedId}/preview`);
+  assert.equal(preview.status, 200);
+  assert.equal((await preview.json()).sources[0].section, 'Guide / Import');
+  assert.equal((await request(app, admin, `/api/manage/versions/${importedId}/publish`, { method: 'POST' })).status, 204);
+  assert.match((await search(app, engineer, 'E201'))[0].text, /Native import code E201/);
+
+  assert.equal((await upload(app, admin, '%PDF-synthetic', 'update.pdf')).status, 202);
+  assert.equal(await worker.tick(), true);
+  assert.deepEqual(routed, [...nativeFormats, 'cloud-pdf']);
+});
+
+test('image upload fills missing metadata and reports specific validation errors', async (t) => {
+  const { store } = await fixture(t);
+  const app = await startApp(t, store);
+  const admin = await login(app, 'admin');
+  const filename = '现场截图.png';
+
+  function submit({ key, title, contents = 'image fixture' }: { key?: string; title?: string; contents?: string } = {}) {
+    const form = new FormData();
+    form.set('library', 'engineering');
+    if (key !== undefined) form.set('key', key);
+    if (title !== undefined) form.set('title', title);
+    form.set('file', new File([contents], filename));
+    return request(app, admin, '/api/manage/documents', { method: 'POST', body: form });
+  }
+
+  const response = await submit({ key: '', title: '   ' });
+  assert.equal(response.status, 202);
+  const { id } = await response.json();
+  const document = await store.document((await store.version(id))!.documentId);
+  assert.equal(document?.title, '现场截图');
+  assert.match(document?.key ?? '', /^[a-z0-9][a-z0-9_-]{0,63}$/);
+  const repeated = await submit({ key: document?.key });
+  assert.equal(repeated.status, 200);
+  assert.equal((await repeated.json()).id, id);
+  assert.equal((await submit()).status, 202);
+
+  for (const [fields, message] of [
+    [{ key: '中文标识' }, /文档标识须以/],
+    [{ title: 'x'.repeat(121) }, /文档标题最多/],
+    [{ contents: '' }, /请选择非空文件/],
+  ] as const) {
+    const rejected = await submit(fields);
+    assert.equal(rejected.status, 400);
+    assert.match((await rejected.json()).error, message);
+  }
+});
+
 test('a claimed job resumes after the store is reopened', async (t) => {
   const state = await fixture(t);
   const app = await startApp(t, state.store);
@@ -179,6 +261,171 @@ test('a claimed job resumes after the store is reopened', async (t) => {
   assert.equal((await reopened.version(version.id))?.state, 'ready');
   assert.equal((await reopened.version(version.id))?.attempts, 1);
   assert.match((await reopened.preview(version.id))[0].text, /recovered/);
+});
+
+test('answers default to the configured agent and allow an explicit baseline', async (t) => {
+  const { store } = await fixture(t);
+  const app = await startApp(t, store, {
+    agentDecision: async () => ({ action: 'answer', answer: 'Checked the guide.', citations: ['1'] }),
+    answerer: async () => ({ answer: 'Baseline guide.', citations: ['1'] }),
+  });
+  const admin = await login(app, 'admin');
+  const uploaded = await upload(app, admin, '# Guide\nE102 requires a coolant check');
+  assert.equal(uploaded.status, 202);
+  const { id } = await uploaded.json();
+  assert.equal(await createWorker(store).tick(), true);
+  assert.equal((await request(app, admin, `/api/manage/versions/${id}/publish`, { method: 'POST' })).status, 204);
+
+  const answer = (body: unknown) => request(app, admin, '/api/answers', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const defaultResponse = await answer({ question: 'E102' });
+  assert.equal(defaultResponse.status, 200);
+  const agent = await defaultResponse.json();
+  assert.equal(agent.status, 'answered');
+  assert.equal(agent.answer, 'Checked the guide.');
+  assert.deepEqual(agent.agent, { action: 'answered', searches: 1, modelCalls: 1 });
+  assert.deepEqual(agent.citations, [{ number: '1', url: agent.sources[0].url }]);
+
+  const baselineResponse = await answer({ question: 'E102', strategy: 'baseline' });
+  assert.equal(baselineResponse.status, 200);
+  const baseline = await baselineResponse.json();
+  assert.equal(baseline.status, 'answered');
+  assert.equal(baseline.answer, 'Baseline guide.');
+  assert.equal(baseline.agent, undefined);
+});
+
+test('agent query enhancement retrieves scoped auxiliary evidence through HTTP', async (t) => {
+  const { store } = await fixture(t);
+  const original = 'originalneedle';
+  const rewritten = 'rewrittenneedle';
+  const stepBack = 'stepbackneedle';
+  const hyde = 'hydeneedle';
+  const vectorQueries: string[] = [];
+  const decisions: { evidence: readonly { id: string; text: string }[]; canRewrite: boolean }[] = [];
+  let auxiliaryId = '';
+  let wrongLibraryId = '';
+  let restrictedId = '';
+  const app = await startApp(t, store, {
+    queryEnhancement: true,
+    vectors: { query: async (query, scope) => {
+      vectorQueries.push(query);
+      assert.ok(scope.every(({ library }) => library === 'general'));
+      return [wrongLibraryId, restrictedId, ...(query === hyde ? [auxiliaryId] : [])];
+    } },
+    agentDecision: async ({ evidence, canRewrite }) => {
+      decisions.push({ evidence, canRewrite });
+      if (canRewrite) return { action: 'rewrite', query: rewritten, stepBackQuery: stepBack, hydeDocument: hyde };
+      const auxiliary = evidence.find(({ text }) => text.includes('vectoronlyevidence'));
+      return { action: 'answer', answer: 'Auxiliary evidence found.', citations: auxiliary ? [auxiliary.id] : [] };
+    },
+  });
+  const admin = await login(app, 'admin');
+  const engineer = await login(app, 'engineer');
+
+  async function addDocument(library: string, key: string, contents: string, publish: boolean) {
+    const form = new FormData();
+    form.set('library', library);
+    form.set('key', key);
+    form.set('title', key);
+    form.set('file', new File([contents], `${key}.md`));
+    const response = await request(app, admin, '/api/manage/documents', { method: 'POST', body: form });
+    assert.equal(response.status, 202);
+    const { id } = await response.json();
+    assert.equal(await createWorker(store).tick(), true);
+    const sources = await store.preview(id);
+    if (publish) assert.equal((await request(app, admin, `/api/manage/versions/${id}/publish`, { method: 'POST' })).status, 204);
+    return sources;
+  }
+
+  const sources = await addDocument('general', 'enhancement', [
+    '# Guide', '## Original', original, '## Rewrite', rewritten, '## Step back', stepBack,
+    '## Vector evidence', 'vectoronlyevidence', '## HyDE keyword only', hyde,
+  ].join('\n\n'), true);
+  auxiliaryId = sources.find(({ text }) => text.includes('vectoronlyevidence'))!.id;
+  wrongLibraryId = (await addDocument('engineering', 'other-library', '# Other\nwronglibraryevidence', true))[0].id;
+  restrictedId = (await addDocument('general', 'unpublished', '# Private\nrestrictedevidence', false))[0].id;
+
+  const response = await request(app, engineer, '/api/answers', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ question: original, library: 'general' }),
+  });
+  assert.equal(response.status, 200);
+  const answer = await response.json();
+  assert.equal(answer.status, 'answered');
+  assert.equal(answer.answer, 'Auxiliary evidence found.');
+  assert.equal(answer.agent.searches, 2);
+  assert.equal(answer.agent.modelCalls, 2);
+  assert.deepEqual(decisions.map(({ canRewrite }) => canRewrite), [true, false]);
+  assert.ok(decisions[0].evidence.some(({ text }) => text.includes(original)));
+  for (const text of [rewritten, stepBack, 'vectoronlyevidence']) {
+    assert.ok(decisions[1].evidence.some((source) => source.text.includes(text)), text);
+  }
+  for (const query of [original, rewritten, stepBack, hyde]) assert.ok(vectorQueries.includes(query), query);
+  assert.equal(answer.retrieval.mode, 'hybrid');
+  assert.equal(answer.retrieval.degraded, false);
+  assert.ok(answer.sources.some(({ id }: { id: string }) => id === auxiliaryId));
+  assert.deepEqual(answer.citations, [{
+    number: decisions[1].evidence.find(({ text }) => text.includes('vectoronlyevidence'))!.id,
+    url: `/api/sources/${auxiliaryId}`,
+  }]);
+  assert.equal((await request(app, engineer, answer.citations[0].url)).status, 200);
+  assert.doesNotMatch(JSON.stringify({ sources: answer.sources, decisions }), /wronglibraryevidence|restrictedevidence|hydeneedle/);
+});
+
+test('intent routing is agent-only and its eval metadata respects document withdrawal', async (t) => {
+  const { store } = await fixture(t);
+  const fetchLimits: (number | undefined)[] = [];
+  let chunkId = '';
+  let documentId = '';
+  let withdrawDuringDecision = false;
+  const app = await startApp(t, store, {
+    agentIntentRouting: true,
+    agentRetrievalEval: true,
+    vectors: { async query(_question, _scope, _signal, limit) { fetchLimits.push(limit); return [chunkId]; } },
+    agentDecision: async () => {
+      if (withdrawDuringDecision) await store.withdraw(documentId);
+      return { action: 'answer', answer: 'Read the index guide.', citations: ['1'] };
+    },
+  });
+  const admin = await login(app, 'admin');
+  const reader = await login(app, 'reader');
+  const uploaded = await upload(app, admin, '# Index\nThe index is unavailable during maintenance.');
+  assert.equal(uploaded.status, 202);
+  const { id } = await uploaded.json();
+  documentId = (await store.version(id))!.documentId;
+  assert.equal(await createWorker(store).tick(), true);
+  chunkId = (await store.preview(id))[0].id;
+  assert.equal((await request(app, admin, `/api/manage/versions/${id}/publish`, { method: 'POST' })).status, 204);
+
+  const question = 'Why is the index unavailable?';
+  const ask = (cookie: string, strategy: 'agent' | 'baseline') => request(app, cookie, '/api/answers', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ question, strategy, library: 'engineering', intent: 'exact' }),
+  });
+  const routed = await (await ask(admin, 'agent')).json();
+  assert.equal(routed.status, 'answered');
+  assert.equal(routed.agent.intent, 'semantic');
+  assert.equal(routed.agent.modelCalls, 1);
+  assert.deepEqual(routed.agent.firstSearch, { retrieval: { mode: 'hybrid', degraded: false },
+    sources: [{ title: routed.sources[0].title, section: routed.sources[0].section, library: 'engineering' }] });
+
+  const forbidden = await (await ask(reader, 'agent')).json();
+  assert.equal(forbidden.status, 'insufficient');
+  assert.equal(forbidden.agent.searches, 0);
+  assert.equal(forbidden.agent.firstSearch, undefined);
+  assert.deepEqual(forbidden.sources, []);
+
+  assert.equal((await (await ask(admin, 'baseline')).json()).agent, undefined);
+  assert.equal((await request(app, admin, `/api/search?mode=hybrid&q=${encodeURIComponent(question)}`)).status, 200);
+  assert.deepEqual(fetchLimits, [20, 15, 15]);
+
+  withdrawDuringDecision = true;
+  const withdrawn = await (await ask(admin, 'agent')).json();
+  assert.equal(withdrawn.status, 'insufficient');
+  assert.deepEqual(withdrawn.sources, []);
+  assert.deepEqual(withdrawn.agent.firstSearch.sources, []);
+  assert.doesNotMatch(JSON.stringify(withdrawn), /Engineering guide/);
 });
 
 test('an answer in flight does not reveal withdrawn evidence', async (t) => {

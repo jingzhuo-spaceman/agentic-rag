@@ -15,7 +15,7 @@
     "db:migrate:sqlite": "node --env-file-if-exists=.env backend/scripts/migrate-sqlite.ts",
     "diagnostics:retrieval": "node --env-file-if-exists=.env backend/tools/diagnostics/check-retrieval.ts",
     "diagnostics:serve": "node --env-file-if-exists=.env backend/tools/diagnostics/server.ts",
-    "test": "npm run build:server && node --env-file-if-exists=.env --test backend/test/*.test.ts backend/dist/test/api.e2e.js eval/*.test.mjs",
+    "test": "npm run build:server && node --env-file-if-exists=.env --test backend/test/*.test.ts backend/dist/test/*.e2e.js eval/*.test.mjs",
     "typecheck": "tsc -p frontend/tsconfig.json && tsc -p backend/tsconfig.test.json --noEmit"
   },
   "dependencies": {
@@ -24,6 +24,7 @@
     "@hono/node-server": "^1.19.11",
     "@langchain/core": "^1.5.6",
     "@langchain/langgraph": "^1.8.1",
+    "@langchain/langgraph-checkpoint-postgres": "^1.2.0",
     "@nestjs/common": "^12.7.2",
     "@nestjs/core": "^12.7.2",
     "@nestjs/platform-express": "^12.7.2",
