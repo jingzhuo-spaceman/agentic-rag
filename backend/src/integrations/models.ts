@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from 'node:readline';
 import { OperationalError } from '../runtime/observability.ts';
 
 export type Evidence = { id: string; text: string };
@@ -21,7 +22,6 @@ async function codexJson(
   signal?.throwIfAborted();
   const directory = await mkdtemp(join(tmpdir(), "rag-codex-"));
   const schemaPath = join(directory, "schema.json");
-  const outputPath = join(directory, "answer.json");
 
   try {
     await writeFile(schemaPath, JSON.stringify({
@@ -31,16 +31,15 @@ async function codexJson(
       additionalProperties: false,
     }));
 
-    await new Promise<void>((resolve, reject) => {
+    const output = await new Promise<string>((resolve, reject) => {
       signal?.throwIfAborted();
       const child = spawn("codex", [
-        "--ask-for-approval", "never", "exec", "--ephemeral", "--sandbox", "read-only",
+        "--ask-for-approval", "never", "exec", "--json", "--ephemeral", "--sandbox", "read-only",
         '--disable', 'hooks', '--disable', 'plugins', '--disable', 'shell_tool',
         '--config', 'mcp_servers={}', '--config', 'web_search="disabled"',
         ...(reasoningEffort ? ['--config', `model_reasoning_effort="${reasoningEffort}"`] : []),
-        "--skip-git-repo-check", "--output-schema", schemaPath,
-        "--output-last-message", outputPath, prompt,
-      ], { cwd: directory, stdio: ["pipe", "ignore", "ignore"], detached: process.platform !== 'win32' });
+        "--skip-git-repo-check", "--output-schema", schemaPath, prompt,
+      ], { cwd: directory, stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== 'win32' });
       const stop = () => {
         try {
           if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
@@ -55,24 +54,45 @@ async function codexJson(
       signal?.addEventListener('abort', stop, { once: true });
       if (signal?.aborted) stop();
       let spawnError: Error | undefined;
+      let text: string | undefined;
+      let terminal: 'completed' | 'failed' | undefined;
+      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      lines.on('line', (line) => {
+        if (terminal) return;
+        let event: { type?: unknown; item?: { type?: unknown; text?: unknown } } | null;
+        try { event = JSON.parse(line); } catch { return; }
+        if (event?.type === 'item.completed' && event.item?.type === 'agent_message' && typeof event.item.text === 'string') {
+          text = event.item.text;
+        }
+        if (event?.type === 'turn.completed' || event?.type === 'turn.failed') {
+          terminal = event.type === 'turn.completed' ? 'completed' : 'failed';
+          // The structured turn is final; do not spend the request budget on CLI shutdown.
+          stop();
+        }
+      });
       child.on("error", (error) => { spawnError = error; });
       child.on("close", (code) => {
         clearTimeout(timer);
+        lines.close();
         signal?.removeEventListener('abort', stop);
         if (signal?.aborted) reject(signal.reason);
         else if (spawnError) reject(new OperationalError('unavailable', 'Codex could not start'));
         else if (timedOut) reject(new OperationalError('timeout', 'Codex timed out'));
+        else if (terminal === 'completed' && text !== undefined) resolve(text);
+        else if (terminal === 'completed') reject(new OperationalError('invalid_output', 'Codex completed without an answer'));
+        else if (terminal === 'failed') reject(new OperationalError('unavailable', 'Codex turn failed'));
         else if (code !== 0) reject(new OperationalError('unavailable', `Codex exited with code ${code}`));
-        else resolve();
+        else reject(new OperationalError('invalid_output', 'Codex did not complete the turn'));
       });
       child.stdin.on("error", () => {});
       child.stdin.end(JSON.stringify(data));
     });
 
     signal?.throwIfAborted();
-    const result: unknown = await readFile(outputPath, 'utf8').then((text) => JSON.parse(text)).catch(() => {
+    let result: unknown;
+    try { result = JSON.parse(output); } catch {
       throw new OperationalError('invalid_output', 'Codex did not produce valid JSON');
-    });
+    }
     if (typeof result !== "object" || result === null || Array.isArray(result)) {
       throw new OperationalError('invalid_output', 'Invalid Codex response');
     }

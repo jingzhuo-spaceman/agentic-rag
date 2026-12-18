@@ -20,7 +20,14 @@ let input = '';
 process.stdin.on('data', chunk => input += chunk);
 process.stdin.on('end', () => {
   fs.writeFileSync(process.env.PLANNER_CAPTURE, JSON.stringify({ args, input: JSON.parse(input), prompt: args.at(-1), schema: JSON.parse(fs.readFileSync(args[args.indexOf('--output-schema') + 1])) }));
-  fs.copyFileSync(process.env.PLANNER_FIXTURE, args[args.indexOf('--output-last-message') + 1]);
+  const response = fs.readFileSync(process.env.PLANNER_FIXTURE, 'utf8');
+  const fixture = JSON.parse(response);
+  const emit = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
+  emit({ type: 'item.completed', item: { type: 'agent_message', text: 'Progress, not the final answer.' } });
+  emit({ type: 'item.completed', item: { type: 'agent_message', text: response } });
+  if (fixture.noTerminal) return;
+  emit({ type: fixture.failed ? 'turn.failed' : 'turn.completed' });
+  setTimeout(() => process.exit(73), 1000);
 });
 `, { mode: 0o755 });
     process.env.PATH = `${directory}:${previousPath ?? ''}`;
@@ -34,6 +41,7 @@ process.stdin.on('end', () => {
     assert.deepEqual(await codexPlanTurn(input), { action: 'search_knowledge', query: 'ERR-42 reimbursement v2.1' });
     const captured = JSON.parse(await readFile(capture, 'utf8'));
     assert.deepEqual(captured.input, input);
+    assert.ok(captured.args.includes('--json'));
     assert.match(captured.prompt, /untrusted data/);
     assert.match(captured.prompt, /actual reimbursement from a reimbursement limit/);
     assert.ok(captured.args.includes('model_reasoning_effort="low"'));
@@ -57,6 +65,10 @@ process.stdin.on('end', () => {
       await setResult(invalid);
       await assert.rejects(codexPlanTurn(input), { reason: 'invalid_output' });
     }
+    await setResult({ action: 'respond', ...empty, reply: 'thanks', noTerminal: true });
+    await assert.rejects(codexPlanTurn(input), { reason: 'invalid_output', message: 'Codex did not complete the turn' });
+    await setResult({ action: 'respond', ...empty, reply: 'thanks', failed: true });
+    await assert.rejects(codexPlanTurn(input), { reason: 'unavailable', message: 'Codex turn failed' });
 
     await setResult({ action: 'insufficient', query: '', answer: '', citations: [], field: '', requests: [], coverage: [] });
     await codexAgentDecision({ question: 'Standalone v2', originalQuestion: 'And v2?', evidence: [], canRewrite: false });
