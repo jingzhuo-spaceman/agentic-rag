@@ -13,6 +13,9 @@ import type { AuthRequest } from '../runtime/runtime.module.ts';
 
 type AnswerInput = { question: string; scope: string | null; strategy: AnswerStrategy; conversationId?: string };
 const missingMessage = '现有资料缺少依据，无法确认。';
+const validConversationId = (id: unknown): id is string => typeof id === 'string' && !!id.trim() && id.length <= 128;
+const allowsScope = (libraries: readonly string[], scope: string | null) =>
+  scope === null ? libraries.length > 0 : libraries.includes(scope);
 
 @Injectable()
 class AnswersService {
@@ -27,7 +30,7 @@ class AnswersService {
     }
     if (strategy !== 'baseline' && strategy !== 'agent') throw new BadRequestException('问答模式无效');
     if (strategy === 'agent' && !this.runtime.agentAvailable) throw new ServiceUnavailableException('Agent 问答未启用');
-    if (conversationId !== undefined && (typeof conversationId !== 'string' || !conversationId.trim() || conversationId.length > 128)) {
+    if (conversationId !== undefined && !validConversationId(conversationId)) {
       throw new BadRequestException('会话标识无效');
     }
     if (conversationId !== undefined && strategy !== 'agent') throw new BadRequestException('仅 Agent 问答支持继续会话');
@@ -49,32 +52,59 @@ class AnswersService {
       if (input.conversationId) {
         if (!await loggedIn()) throw new UnauthorizedException('请先登录');
         const libraries = await store.libraries(username);
-        if (!libraries.some(({ id }) => input.scope === null || id === input.scope)) throw new NotFoundException('未找到会话');
+        if (!allowsScope(libraries.map(({ id }) => id), input.scope)) throw new NotFoundException('未找到会话');
         signal.throwIfAborted();
       }
       const execute = async (session?: ConversationSession) => {
         if (response) stream = openAnswerStream(response, request.requestId, signal);
         const { agent, sources, reason, checkpointId, ...draft } = await this.resolve(request, input, trace, progress, loggedIn, authorize, session);
-        if (signal.aborted) throw new HttpException('请求已取消', 499);
-        if (!await loggedIn()) throw new UnauthorizedException('请先登录');
-        const revoked = (await permittedSources(sources)).length !== sources.length;
-        let conversationId: string | undefined;
-        const validScope = draft.status !== 'clarification_required' || (await store.vectorScope(username, input.scope)).length > 0;
-        if (session && !revoked && validScope &&
-            (draft.status === 'answered' || draft.status === 'clarification_required') && checkpointId) {
-          if (signal.aborted) throw new HttpException('请求已取消', 499);
-          if (!await loggedIn()) throw new UnauthorizedException('请先登录');
-          signal.throwIfAborted();
+        signal.throwIfAborted();
+        const answerId = await store.recordAnswer(username);
+        const [active, permitted, initial, libraries, validClarificationScope] = await Promise.all([
+          loggedIn(), permittedSources(sources), permittedSources(agent?.firstSearch?.sources ?? []),
+          session ? store.libraries(username) : [],
+          session && draft.status === 'clarification_required'
+            ? store.vectorScope(username, input.scope).then((scope) => scope.length > 0) : true,
+        ]);
+        signal.throwIfAborted();
+        if (!active) throw new UnauthorizedException('请先登录');
+        const scopeAllowed = !session || allowsScope(libraries.map(({ id }) => id), input.scope);
+        const revoked = reason === 'forbidden' || permitted.length !== sources.length || (!!input.conversationId && !scopeAllowed);
+        let conversationId = session && input.conversationId && !revoked ? session.id : undefined;
+        let turnSequence: number | undefined;
+        const { status } = draft;
+        if (session && !revoked && scopeAllowed && validClarificationScope &&
+            (status === 'direct_reply' || status === 'insufficient' || ((status === 'answered' || status === 'clarification_required') && checkpointId))) {
+          const sourceIds = new Map(permitted.map(({ id }) => [sourceUrl(id), id]));
+          const citations = draft.citations?.flatMap(({ number, url }) => {
+            const sourceId = sourceIds.get(url);
+            return sourceId ? [{ number, sourceId }] : [];
+          });
           try {
-            await session.commit(checkpointId);
-            conversationId = session.id;
+            turnSequence = await session.commitTurn(status === 'answered' || status === 'clarification_required' ? checkpointId : undefined, {
+              question: input.question.trim(), status, answer: draft.answer, citations,
+              sources: [...sourceIds.values()], retrieval: draft.retrieval,
+            }, signal);
           } catch (error) {
             if (error instanceof ConversationError) throw error;
-            if (input.conversationId) throw new ServiceUnavailableException('会话服务不可用');
+            signal.throwIfAborted();
+            throw new ServiceUnavailableException('会话服务不可用');
           }
-        } else if (session && input.conversationId && !revoked) conversationId = session.id;
-        if (signal.aborted) throw new HttpException('请求已取消', 499);
-        return { draft, agent, sources, conversationId, revoked, reason };
+          conversationId = session.id;
+        }
+        const firstSearch = agent?.firstSearch && {
+          retrieval: agent.firstSearch.retrieval,
+          sources: initial.map(({ title, section, library }) => ({ title, section, library })),
+        };
+        return { reason: revoked ? 'forbidden' as const : reason, result: {
+          ...draft,
+          ...(revoked ? { status: 'insufficient' as const, answer: missingMessage, citations: [] } : {}),
+          ...(agent ? { agent: { ...agent, firstSearch } } : {}),
+          sources: revoked ? [] : permitted.map(withLink),
+          ...(conversationId ? { conversationId } : {}),
+          ...(turnSequence !== undefined ? { turnSequence } : {}),
+          answerId,
+        } };
       };
       let outcome: Awaited<ReturnType<typeof execute>>;
       if (input.strategy === 'baseline' || !this.runtime.conversations) outcome = await execute();
@@ -90,34 +120,27 @@ class AnswersService {
             if (error.code === 'not_found') throw new NotFoundException('未找到会话');
             throw new ConflictException('会话正在处理中');
           }
-          if (!started && !input.conversationId) outcome = await execute();
-          else if (!started) throw new ServiceUnavailableException('会话服务不可用');
-          else throw error;
+          signal.throwIfAborted();
+          if (!started) throw new ServiceUnavailableException('会话服务不可用');
+          throw error;
         }
       }
-      if (signal.aborted) throw new HttpException('请求已取消', 499);
-      const { draft, agent, sources, conversationId, reason } = outcome;
-      const answerId = await store.recordAnswer(username);
-      const [active, permitted, initial] = await Promise.all([
-        loggedIn(), permittedSources(sources), permittedSources(agent?.firstSearch?.sources ?? []),
-      ]);
-      if (signal.aborted) throw new HttpException('请求已取消', 499);
-      if (!active) throw new UnauthorizedException('请先登录');
-      const revoked = outcome.revoked || permitted.length !== sources.length;
-      const firstSearch = agent?.firstSearch && {
-        retrieval: agent.firstSearch.retrieval,
-        sources: initial.map(({ title, section, library }) => ({ title, section, library })),
-      };
-      const result = {
-        ...draft,
-        ...(revoked ? { status: 'insufficient' as const, answer: missingMessage, citations: [] } : {}),
-        ...(agent ? { agent: { ...agent, firstSearch } } : {}),
-        sources: revoked ? [] : permitted.map(withLink),
-        ...(conversationId && !revoked ? { conversationId } : {}),
-        answerId,
-      };
+      signal.throwIfAborted();
+      let { result, reason } = outcome;
+      if (result.turnSequence !== undefined) {
+        // Saving may have waited on the database while the session or document access changed.
+        const [active, allowed, libraries] = await Promise.all([loggedIn(), permittedSources(result.sources), store.libraries(username)]);
+        signal.throwIfAborted();
+        if (!active) throw new UnauthorizedException('请先登录');
+        if (allowed.length !== result.sources.length || !allowsScope(libraries.map(({ id }) => id), input.scope)) {
+          result = { status: 'insufficient', answer: missingMessage, citations: [], sources: [], retrieval: result.retrieval, answerId: result.answerId };
+          reason = 'forbidden';
+        } else if (result.conversationId && result.status !== 'direct_reply') {
+          this.runtime.scheduleConversationTitle(username, result.conversationId);
+        }
+      }
       stream?.result(result);
-      trace.finish(result.status, revoked ? 'forbidden' : reason);
+      trace.finish(result.status, reason);
       return result;
     } catch (error) {
       const reason = signal.aborted ? 'cancelled' : error instanceof UnauthorizedException ? 'forbidden' : failureReason(error);
@@ -133,7 +156,7 @@ class AnswersService {
     loggedIn: () => Promise<boolean>, authorize: (source: Source) => Promise<boolean>, session?: ConversationSession) {
     const { username, requestSignal: signal } = request;
     const { question, scope, strategy } = input;
-    const { store, answerer, agentDecision, agentIntentRouting, agentRetrievalEval, defaultMode } = this.runtime;
+    const { store, answerer, agentDecision, agentPlanner, agentIntentRouting, agentRetrievalEval, defaultMode } = this.runtime;
     const permittedSources = (sources: readonly Source[]) => store.sources(username, sources.map(({ id }) => id));
     let searchAttempt = 1;
     let decisionAttempt = 0;
@@ -150,6 +173,8 @@ class AnswersService {
     const agent = strategy === 'agent' && agentDecision ? await trace.measure('agent', 1, signal, () => this.runtime.agentRun({
       question, search, signal, queryEnhancement: this.runtime.queryEnhancement,
       ...(session ? { conversation: { id: session.id, checkpointId: session.checkpointId } } : {}),
+      plan: agentPlanner && ((input, modelSignal = signal) => trace.measure('model_plan', 1, modelSignal,
+        () => agentPlanner(input, modelSignal))),
       decide: (input, modelSignal = signal) => trace.measure('model_decide', ++decisionAttempt, modelSignal,
         () => agentDecision(input, modelSignal)),
       intentRouting: agentIntentRouting, captureFirstSearch: agentRetrievalEval,
@@ -161,14 +186,16 @@ class AnswersService {
       },
       onFailure: (error, agentSignal) => { agentFailure = failureReason(error, agentSignal); },
     }), () => agentFailure) : undefined;
+    if (agent?.plan) trace.plan(agent.plan);
     if (!agent) progress({ stage: 'searching', attempt: 1 });
     const result = agent ?? await search(question, signal);
     if (signal.aborted) throw new HttpException('请求已取消', 499);
     if (!await loggedIn()) throw new UnauthorizedException('请先登录');
     const sources = await permittedSources(result.sources);
-    const retrieval = result.retrieval ?? { mode: defaultMode, degraded: false };
+    const retrieval = agent?.action === 'respond' ? undefined : result.retrieval ?? { mode: defaultMode, degraded: false };
     const details = agent && {
       action: agent.action, searches: agent.searches, modelCalls: agent.modelCalls, intent: agent.intent, firstSearch: agent.firstSearch,
+      plan: agent.plan,
     };
     const respond = (status: AnswerStatus, sources: Source[], answer?: string, citations?: { number: string; url: string }[],
       reason?: FailureReason) => ({
@@ -180,6 +207,7 @@ class AnswersService {
       return permitted.length ? respond('generation_unavailable', permitted, undefined, undefined, reason) : missing([], reason);
     };
     if (agent && sources.length !== result.sources.length) return missing([], 'forbidden');
+    if (agent?.action === 'respond') return respond('direct_reply', [], agent.directReply, []);
     if (agent?.action === 'clarify') {
       return respond('clarification_required', sources, agent.clarification ?? '请补充要查询的具体对象，例如假期类型、产品名称或版本号。', []);
     }
@@ -242,6 +270,59 @@ class KnowledgeController {
     const source = await this.runtime.store.source(request.username, id);
     if (!source) throw new NotFoundException('未找到原文');
     return withLink(source);
+  }
+
+  @Get('conversations')
+  async conversations(@Req() request: AuthRequest, @Query('cursor') cursor: unknown) {
+    if (cursor !== undefined && (typeof cursor !== 'string' || !cursor || cursor.length > 512)) {
+      throw new BadRequestException('会话分页参数无效');
+    }
+    const { store, conversations } = this.runtime;
+    if (!conversations) return { conversations: [], nextCursor: null };
+    const libraries = await store.libraries(request.username);
+    try {
+      const result = await conversations.list(request.username, libraries.map(({ id }) => id), cursor);
+      const [active, currentLibraries] = await Promise.all([store.user(sessionToken(request)), store.libraries(request.username)]);
+      if (active !== request.username) throw new UnauthorizedException('请先登录');
+      const allowed = currentLibraries.map(({ id }) => id);
+      const visible = result.conversations.filter(({ library }) => allowsScope(allowed, library));
+      return { conversations: visible, nextCursor: visible.length === result.conversations.length ? result.nextCursor : null };
+    } catch (error) {
+      if (error instanceof ConversationError && error.code === 'invalid_cursor') throw new BadRequestException('会话分页参数无效');
+      throw error;
+    }
+  }
+
+  @Get('conversations/:id')
+  async conversation(@Req() request: AuthRequest, @Param('id') id: string, @Query('before') beforeInput: unknown) {
+    if (!validConversationId(id)) throw new NotFoundException('未找到会话');
+    const before = beforeInput === undefined ? undefined : typeof beforeInput === 'string' && /^\d{1,16}$/.test(beforeInput)
+      ? Number(beforeInput) : NaN;
+    if (before !== undefined && (!Number.isInteger(before) || before < 1 || before > 2147483647)) {
+      throw new BadRequestException('会话分页参数无效');
+    }
+    const { store, conversations } = this.runtime;
+    const { username } = request;
+    const libraries = await store.libraries(username);
+    const detail = await conversations?.detail(username, libraries.map(({ id }) => id), id, before);
+    if (!detail) throw new NotFoundException('未找到会话');
+    const ids = [...new Set(detail.turns.flatMap(({ sources }) => sources))];
+    const [sources, currentLibraries, active] = await Promise.all([
+      store.sources(username, ids), store.libraries(username), store.user(sessionToken(request)),
+    ]);
+    if (active !== username) throw new UnauthorizedException('请先登录');
+    const allowed = currentLibraries.map(({ id }) => id);
+    if (!allowsScope(allowed, detail.conversation.library)) throw new NotFoundException('未找到会话');
+    const sourceById = new Map(sources.filter(({ library }) => allowed.includes(library))
+      .map(({ id, title, section, library }) => [id, withLink({ id, title, section, library })]));
+    return { ...detail, turns: detail.turns.map((turn) => ({
+      sequence: turn.sequence, question: turn.question, createdAt: turn.createdAt,
+      answer: turn.sources.every((id) => sourceById.has(id)) ? {
+        status: turn.status, answer: turn.answer, retrieval: turn.retrieval,
+        citations: turn.citations?.map(({ number, sourceId }) => ({ number, url: sourceUrl(sourceId) })),
+        sources: turn.sources.map((id) => sourceById.get(id)!),
+      } : null,
+    })) };
   }
 
   @Post('answers')

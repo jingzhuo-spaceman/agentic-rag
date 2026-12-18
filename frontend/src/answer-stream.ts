@@ -113,7 +113,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isAnswer(value: Record<string, unknown>): value is Answer {
   return (value.conversationId === undefined || (typeof value.conversationId === 'string' && value.conversationId.length > 0)) &&
     Array.isArray(value.sources) && (value.status === 'answered' || value.status === 'insufficient' ||
-    value.status === 'generation_unavailable' || value.status === 'clarification_required');
+    value.status === 'generation_unavailable' || value.status === 'clarification_required' || value.status === 'direct_reply');
 }
 
 function invalidEvent() { return new Error('问答进度响应格式无效。'); }

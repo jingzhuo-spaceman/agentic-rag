@@ -4,6 +4,7 @@ import { requestAnswer } from '../frontend/src/answer-stream.ts';
 
 const input = { question: '测试问题', library: 'docs' };
 const answer = { status: 'answered', answer: '处理方法见原文。[1]', sources: [], citations: [{ number: '1', url: '/api/sources/a' }] };
+const directReply = { status: 'direct_reply', answer: '你好！', sources: [], citations: [] };
 const encoder = new TextEncoder();
 const frame = (event, data, newline = '\n') => `event: ${event}${newline}data: ${JSON.stringify(data)}${newline}${newline}`;
 const ready = frame('ready', { requestId: 'req-1' });
@@ -58,6 +59,21 @@ test('emits progress without waiting for an answer and aborts a pending read', a
   assert.equal(fetch.mock.callCount(), 1);
   assert.equal(canceled, true);
   assert.equal(body.locked, false);
+});
+
+test('accepts a direct reply after deciding progress', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => sse(ready + frame('progress', { stage: 'deciding', attempt: 1 }) + frame('result', directReply)));
+  const progress = [];
+  assert.deepEqual(await requestAnswer(input, new AbortController().signal, (...event) => progress.push(event)), directReply);
+  assert.deepEqual(progress, [['deciding', 1]]);
+});
+
+test('accepts a direct reply from the JSON fallback', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === '/api/answers/stream'
+    ? Response.json({ error: '未找到页面或接口' }, { status: 404 })
+    : Response.json(directReply));
+  assert.deepEqual(await load(), directReply);
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: [url] }) => url), ['/api/answers/stream', '/api/answers']);
 });
 
 test('treats failed as terminal, surfaces its code and request ID, and cancels the reader', async (t) => {

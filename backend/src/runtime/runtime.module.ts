@@ -4,7 +4,7 @@ import type { Request } from 'express';
 import { resolve } from 'node:path';
 import { createAgent, runAgent } from '../answers/agent.ts';
 import { postgresConversations, type ConversationStore } from '../answers/conversations.ts';
-import { codexAgentDecision, codexAnswer } from '../integrations/models.ts';
+import { codexAgentDecision, codexAnswer, codexConversationTitle, codexPlanTurn } from '../integrations/models.ts';
 import { parseLocalMineru } from '../integrations/mineru-local.ts';
 import { KnowledgeStore } from '../database/knowledge-store.ts';
 import { createWorker } from '../documents/ingestion-worker.ts';
@@ -36,6 +36,8 @@ export type RuntimeOptions = {
   pdfMode?: 'cloud' | 'local';
   answerer?: typeof codexAnswer;
   agentDecision?: typeof codexAgentDecision;
+  agentPlanner?: typeof codexPlanTurn;
+  conversationTitle?: typeof codexConversationTitle;
   queryEnhancement?: boolean;
   agentIntentRouting?: boolean;
   agentRetrievalEval?: boolean;
@@ -54,6 +56,7 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
   readonly pdfMode: 'cloud' | 'local';
   readonly answerer?: typeof codexAnswer;
   readonly agentDecision?: typeof codexAgentDecision;
+  readonly agentPlanner?: typeof codexPlanTurn;
   readonly queryEnhancement: boolean;
   readonly agentIntentRouting: boolean;
   readonly agentRetrievalEval: boolean;
@@ -70,6 +73,10 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
   private readonly options: RuntimeOptions;
   private workerTimer?: ReturnType<typeof setInterval>;
   private vectorTimer?: ReturnType<typeof setInterval>;
+  private readonly conversationTitle?: typeof codexConversationTitle;
+  private readonly titleAbort = new AbortController();
+  private readonly titleQueue = new Map<string, { username: string; id: string }>();
+  private readonly titleJobs = new Map<string, Promise<void>>();
 
   constructor(@Inject(optionsToken) options: RuntimeOptions) {
     this.options = options;
@@ -85,6 +92,9 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
     this.pdfMode = pdfMode;
     this.answerer = options.answerer ?? (provider === 'codex' ? codexAnswer : undefined);
     this.agentDecision = options.agentDecision ?? (provider === 'codex' && env.AGENT_ENABLED === '1' ? codexAgentDecision : undefined);
+    this.agentPlanner = options.agentPlanner ?? (this.agentDecision && provider === 'codex' && env.AGENT_DYNAMIC_TOOLS === '1'
+      ? codexPlanTurn : undefined);
+    this.conversationTitle = options.conversationTitle ?? (provider === 'codex' ? codexConversationTitle : undefined);
     this.queryEnhancement = options.queryEnhancement ?? (env.AGENT_QUERY_ENHANCEMENT === '1');
     this.agentIntentRouting = options.agentIntentRouting ?? env.AGENT_INTENT_ROUTING === '1';
     this.agentRetrievalEval = options.agentRetrievalEval ?? env.AGENT_RETRIEVAL_EVAL === '1';
@@ -93,7 +103,7 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
     this.metricsToken = (options.metricsToken ?? env.METRICS_TOKEN) || undefined;
     this.ownsStore = options.store === undefined;
     const checkpointUrl = env.AGENT_CHECKPOINT_DATABASE_URL || env.DATABASE_URL;
-    this.conversations = options.conversations ?? (this.agentDecision && checkpointUrl ? postgresConversations(checkpointUrl) : undefined);
+    this.conversations = options.conversations ?? (checkpointUrl ? postgresConversations(checkpointUrl) : undefined);
     this.ownsConversations = Boolean(this.conversations && !options.conversations);
     const persistentAgent = this.conversations && createAgent(this.conversations.checkpointer);
     this.agentRun = (turn) => (turn.conversation && persistentAgent ? persistentAgent : runAgent)({
@@ -141,6 +151,47 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
 
   get agentAvailable() { return Boolean(this.agentDecision); }
 
+  scheduleConversationTitle(username: string, id: string) {
+    if (!this.conversations || !this.conversationTitle || this.titleAbort.signal.aborted) return;
+    const key = `${username}:${id}`;
+    if (!this.titleQueue.has(key) && this.titleQueue.size >= 32) return;
+    this.titleQueue.set(key, { username, id });
+    this.startTitleJobs();
+  }
+
+  private startTitleJobs() {
+    if (this.titleAbort.signal.aborted) return;
+    for (const [key, { username, id }] of this.titleQueue) {
+      if (this.titleJobs.size >= 2) break;
+      if (this.titleJobs.has(key)) continue;
+      this.titleQueue.delete(key);
+      const job = this.generateTitle(username, id).catch(() => {
+        console.warn('Conversation title generation could not be recorded.');
+      }).finally(() => {
+        this.titleJobs.delete(key);
+        this.startTitleJobs();
+      });
+      this.titleJobs.set(key, job);
+    }
+  }
+
+  private async generateTitle(username: string, id: string) {
+    const { conversations, conversationTitle } = this;
+    if (!conversations || !conversationTitle) return;
+    const signal = AbortSignal.any([this.titleAbort.signal, AbortSignal.timeout(15_000)]);
+    const claim = await conversations.claimTitle(username, id);
+    if (!claim) return;
+    let title: string | undefined;
+    try {
+      const input = claim.questions.slice(-4).map((question) => question.slice(0, 500));
+      const raw = await conversationTitle(input, signal);
+      signal.throwIfAborted();
+      const cleaned = raw.replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+      if (cleaned && Array.from(cleaned).length <= 30) title = cleaned;
+    } catch { /* The session already has a fallback title. */ }
+    await conversations.completeTitle(username, id, claim.attempt, title);
+  }
+
   search(username: string, query: string, library: string | null, signal: AbortSignal,
     mode = this.defaultMode, intent?: RetrievalIntent, vectorInput?: string, onDegraded?: (error: unknown) => void) {
     return retrieve(this.store, { username, query, library, mode, signal, intent, vectorInput, onDegraded }, this.vectors);
@@ -149,10 +200,12 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
   onModuleDestroy() {
     clearInterval(this.workerTimer);
     clearInterval(this.vectorTimer);
+    this.titleAbort.abort();
+    this.titleQueue.clear();
   }
 
   async onApplicationShutdown() {
-    await Promise.allSettled([this.worker?.waitForIdle(), this.vectorIndex?.waitForIdle()]);
+    await Promise.allSettled([this.worker?.waitForIdle(), this.vectorIndex?.waitForIdle(), ...this.titleJobs.values()]);
     await Promise.all([this.ownsStore ? this.store?.close() : undefined,
       this.ownsConversations ? this.conversations?.close() : undefined]);
   }

@@ -3,7 +3,7 @@ import type { ClarificationField } from '../integrations/models.ts';
 import { errorCodes, versions } from '../retrieval/keywords.ts';
 
 export type Task = { id: string; target: string; kind: 'version' | 'code' | 'literal' | 'subtask' };
-export type ConversationMemory = { topic: string; awaiting?: ClarificationField };
+export type ConversationMemory = { topic: string; awaiting?: ClarificationField; clarification?: string; priorTopic?: string };
 export const maxTasks = 3;
 const normalize = (text: string) => text.normalize('NFKC').toLowerCase();
 const targets = (text: string) => {
@@ -38,9 +38,13 @@ export function matchesTask(task: Task, text: string) {
 
 export function describes(source: Source) { return `${source.title}\n${source.section}\n${source.text}`; }
 
+const refersBack = /^(?:那(?:么|如果|这个|那个|它|第|\s|v|版本)|那.+呢[？?]?$|这些(?:呢|怎么|如何)|(?:这个|那个|它)(?:呢|是|怎么|如何|\s)|(?:接着|然后)呢|(?:把|将)?(?:上面|刚才|前面)(?:的|那|提到)|what about\b|and\s+v\d|how about\b)/i;
+const formatOnly = /^(?:(?:请|可以|能否|能不能|能|帮我|用|以|做成|整理成|输出成|生成)[\s]*)+(?:一个|一份)?\s*(?:PPT|幻灯片|表格|要点|清单|列表)(?:\s*(?:展示|呈现|说明|总结|输出))?[\s吗么吧。？?！!]*$/i;
+export const isContextDependentQuestion = (text: string) => refersBack.test(text) || formatOnly.test(text);
+
 export function resolveQuestion(question: string, memory?: ConversationMemory): string | undefined {
   const text = question.trim();
-  const followup = /^(?:那(?:么|如果|这个|那个|它|第|\s|v|版本)|那.+呢[？?]?$|这个呢|那个呢|它呢|接着呢|然后呢|what about\b|and\s+v\d|how about\b)/i.test(text);
+  const followup = isContextDependentQuestion(text);
   const reply = !!memory?.awaiting && text.length <= 40 && !/[?？\n]/.test(text) &&
     !/^(?:怎么|如何|什么|为什么|请问|where\b|what\b|how\b|when\b)/i.test(text);
   if (!followup && !reply) return text;
@@ -54,5 +58,5 @@ export function resolveQuestion(question: string, memory?: ConversationMemory): 
 export function remember(question: string, awaiting?: ClarificationField): ConversationMemory {
   // Only use user-supplied text; neither model output nor search evidence becomes memory.
   const topic = question.replace(/\s+/g, ' ').trim();
-  return { topic: topic.length <= 180 ? topic : '', awaiting };
+  return { topic: topic.length <= 360 ? topic : `${topic.slice(0, 179)} ${topic.slice(-180)}`, awaiting };
 }

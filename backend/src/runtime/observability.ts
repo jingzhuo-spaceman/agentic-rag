@@ -1,11 +1,12 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { RetrievalMode } from '../retrieval/retrieve.ts';
+import type { PlanOutcome } from '../answers/agent.ts';
 
 export type AnswerStrategy = 'baseline' | 'agent';
-export type AnswerStatus = 'answered' | 'insufficient' | 'clarification_required' | 'generation_unavailable';
+export type AnswerStatus = 'answered' | 'direct_reply' | 'insufficient' | 'clarification_required' | 'generation_unavailable';
 type Transport = 'json' | 'sse';
 type Worker = 'ingestion' | 'vector';
-type Stage = 'search' | 'agent' | 'model_decide' | 'model_generate';
+type Stage = 'search' | 'agent' | 'model_plan' | 'model_decide' | 'model_generate';
 export type FailureReason = 'cancelled' | 'timeout' | 'invalid_output' | 'unavailable' | 'forbidden' | 'internal';
 type LogWriter = (entry: Record<string, unknown>) => void;
 
@@ -146,6 +147,7 @@ export class Observability {
         this.retrievals.add({ mode: requestedMode, outcome });
         this.log({ event: 'answer.retrieval', ...context, requestedMode, actualMode, outcome, reason });
       },
+      plan: (action: PlanOutcome) => this.log({ event: 'answer.plan', ...context, action }),
       finish: (outcome: AnswerStatus | 'cancelled' | 'failed', reason?: FailureReason) => {
         if (finished) return;
         finished = true;
