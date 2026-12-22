@@ -52,3 +52,17 @@ test('scrape authentication rejects missing, wrong and non-Bearer credentials', 
     assert.equal(authorizedScrape('opaque', header), false);
   }
 });
+
+test('rerank metrics count successful, skipped and classified fallback outcomes separately', () => {
+  const observability = new Observability();
+  observability.rerank('applied');
+  observability.rerank('skipped');
+  observability.rerank('fallback', 'timeout');
+  observability.rerank('fallback', 'invalid_output');
+  const text = observability.render();
+  assert.match(text, /rag_rerank_total\{outcome="applied"\} 1/);
+  assert.match(text, /rag_rerank_total\{outcome="skipped"\} 1/);
+  assert.match(text, /rag_rerank_total\{outcome="fallback"\} 2/);
+  assert.match(text, /rag_rerank_failures_total\{reason="timeout"\} 1/);
+  assert.match(text, /rag_rerank_failures_total\{reason="invalid_output"\} 1/);
+});

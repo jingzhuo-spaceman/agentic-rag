@@ -54,7 +54,9 @@ export function createWorker(store: KnowledgeStore, token?: string, parse = pars
         markdown = await local(filePath, job.format);
       }
       reason = 'invalid_document';
-      const sections = markdownSections(markdown, { includeHeadingOnly: job.format !== 'md' && job.format !== 'pdf' });
+      const sections = markdownSections(markdown, {
+        includeHeadingOnly: job.format !== 'md' && job.format !== 'pdf', stripPageMarkers: job.format === 'pdf',
+      });
       if (sections.length === 0) throw new Error('文档没有可检索的正文');
       if (sections.length > 4000) throw new Error('文档的段落过多');
       reason = 'persist_failed';

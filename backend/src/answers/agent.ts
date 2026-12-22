@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import type { BaseCheckpointSaver } from '@langchain/langgraph';
-import type { ClarificationField, SearchRequest, codexAgentDecision, codexAnswer } from '../integrations/models.ts';
+import type { ClarificationField, SearchRequest, TurnPlan, codexAgentDecision, codexAnswer, codexPlanTurn } from '../integrations/models.ts';
 import type { Source } from '../database/knowledge-store.ts';
 import { classifyIntent, type RetrievalIntent } from '../retrieval/intent.ts';
 import type { retrieve } from '../retrieval/retrieve.ts';
@@ -15,15 +15,19 @@ import { OperationalError } from '../runtime/observability.ts';
 type Retrieval = Awaited<ReturnType<typeof retrieve>>;
 type Answer = Awaited<ReturnType<typeof codexAnswer>>;
 type Decision = Awaited<ReturnType<typeof codexAgentDecision>>;
-type Route = 'decide' | 'search' | 'verify' | 'answered' | 'clarify' | 'insufficient' | 'unavailable';
+type Route = 'decide' | 'search' | 'verify' | 'answered' | 'respond' | 'clarify' | 'insufficient' | 'unavailable';
+export type PlanOutcome = TurnPlan['action'] | 'fallback';
 export type AnswerProgress = { stage: 'searching' | 'deciding' | 'requerying' | 'generating'; attempt: number };
 const maxLookups = 5;
 const maxModelCalls = 3;
+const defaultPlanTimeoutMs = 20_000;
 
 type AgentOptions = {
   question: string;
   search: (query: string, signal: AbortSignal, intent?: RetrievalIntent, vectorInput?: string) => Promise<Retrieval>;
   decide: typeof codexAgentDecision;
+  plan?: typeof codexPlanTurn;
+  planTimeoutMs?: number;
   authorize: (source: Source) => boolean | Promise<boolean>;
   hasScope: () => boolean | Promise<boolean>;
   signal: AbortSignal;
@@ -33,6 +37,7 @@ type AgentOptions = {
   queryEnhancement?: boolean;
   conversation?: { id: string; checkpointId?: string };
   onProgress?: (stage: 'searching' | 'deciding' | 'requerying', attempt: number) => void;
+  onAnswerDelta?: (text: string, sources: readonly Source[], signal: AbortSignal) => Promise<boolean>;
   onFailure?: (error: unknown, signal: AbortSignal) => void;
 };
 
@@ -43,6 +48,8 @@ type Turn = {
   matchedSources: Map<string, Set<string>>;
   result?: Retrieval; firstSearch?: Retrieval; draft?: Extract<Decision, { action: 'answer' }>;
   answer?: Answer; field?: ClarificationField; clarification?: string;
+  memory?: ConversationMemory; plan?: PlanOutcome; directReply?: string;
+  answerDeltaOpen: boolean; answerDeltaQueue: Promise<void>; answerDeltaEmitted: boolean;
 };
 
 const State = Annotation.Root({
@@ -50,6 +57,20 @@ const State = Annotation.Root({
   route: Annotation<Route>(), tasks: Annotation<Task[]>(), intent: Annotation<RetrievalIntent | undefined>(),
 });
 const Context = Annotation.Root({ turn: Annotation<Turn>() });
+
+function* answerChunks(answer: string) {
+  const characters = Array.from(answer);
+  // Bound the number of events and never split a Unicode code point.
+  const width = Math.max(80, Math.ceil(characters.length / 32));
+  for (let start = 0; start < characters.length; start += width) {
+    yield { type: 'answer_delta' as const, text: characters.slice(start, start + width).join('') };
+  }
+}
+
+function isAnswerDelta(value: unknown): value is { type: 'answer_delta'; text: string } {
+  return typeof value === 'object' && value !== null && 'type' in value && value.type === 'answer_delta' &&
+    'text' in value && typeof value.text === 'string';
+}
 
 function activeTurn(context?: typeof Context.State) {
   if (!context?.turn) throw new Error('Agent turn context is missing');
@@ -126,25 +147,82 @@ const clarifications: Record<ClarificationField, string> = {
   referent: '请补充要查询的具体对象，例如假期类型、产品名称或版本号。',
 };
 
+const directReplies: Record<Extract<TurnPlan, { action: 'respond' }>['reply'], [string, string]> = {
+  greeting: ['你好！有什么想查的资料？', 'Hello! What would you like to look up?'],
+  thanks: ['不客气！', "You're welcome!"],
+  out_of_scope: ['这个问题不在当前知识库的问答范围内。', 'This question is outside the scope of this knowledge base.'],
+  personal_record: ['我无法查看个人业务记录。要确认实际金额或状态，请到办理该事项的业务系统查看对应单据。',
+    'I cannot access personal records. To confirm the amount or status, open the record in the system where you submitted it.'],
+};
+
+function prepareSearch(turn: Turn, question: string, requestedTasks = requiredTasks(question)) {
+  turn.question = question;
+  if (requestedTasks.length > maxTasks) {
+    turn.field = 'referent';
+    turn.clarification = '一次请比较不超过三项，可指定更小的范围。';
+    return { route: 'clarify' as const, tasks: [], intent: undefined };
+  }
+  turn.pending = { requests: [{ taskId: '', query: question }] };
+  return { route: 'search' as const, tasks: requestedTasks, intent: turn.options.intentRouting ? classifyIntent(question) : undefined };
+}
+
+function preservesConstraints(query: string, original: string, memory: ConversationMemory | undefined, tasks: Task[]) {
+  const knownText = [original, memory?.topic, memory?.priorTopic].filter(Boolean).join('\n');
+  return [errorCodes, versions].every((extract) => {
+    const supplied = extract(query);
+    const known = extract(knownText);
+    return extract(original).every((value) => supplied.includes(value)) && supplied.every((value) => known.includes(value));
+  }) && tasks.every((task) => matchesTask(task, query));
+}
+
 export function createAgent(checkpointer?: BaseCheckpointSaver) {
   const graph = new StateGraph(State, Context)
-    .addNode('prepare_turn', (state, runtime) => {
+    .addNode('prepare_turn', async (_state, runtime) => {
       const turn = activeTurn(runtime.context);
-      turn.signal.throwIfAborted();
-      const question = resolveQuestion(turn.options.question, state.memory);
+      const { options, signal, memory } = turn;
+      signal.throwIfAborted();
+      const original = options.question.trim();
+      if (options.plan) {
+        const planSignal = AbortSignal.any([signal, AbortSignal.timeout(options.planTimeoutMs ?? defaultPlanTimeoutMs)]);
+        const tasks = requiredTasks(original);
+        turn.modelCalls++;
+        options.onProgress?.('deciding', turn.modelCalls);
+        try {
+          const plan = await options.plan({ question: original, memory }, planSignal);
+          planSignal.throwIfAborted();
+          if (plan.action === 'respond' && !tasks.length && !errorCodes(original).length && !versions(original).length &&
+              Object.hasOwn(directReplies, plan.reply)) {
+            turn.plan = plan.action;
+            turn.directReply = directReplies[plan.reply][/\p{Script=Han}/u.test(original) ? 0 : 1];
+            return { route: 'respond' as const, tasks: [], intent: undefined };
+          }
+          if (plan.action === 'clarify') {
+            const question = plan.question.trim();
+            if (question.length > 0 && question.length <= 160 && !/[\r\n]/.test(question) && /[？?]$/.test(question)) {
+              turn.plan = plan.action;
+              turn.field = plan.field;
+              turn.clarification = question;
+              return { route: 'clarify' as const, tasks: [], intent: undefined };
+            }
+          }
+          if (plan.action === 'search_knowledge') {
+            const query = plan.query.trim();
+            if (query && query.length <= 500 && preservesConstraints(query, original, memory, tasks)) {
+              turn.plan = plan.action;
+              return prepareSearch(turn, query, tasks.length ? tasks : requiredTasks(query));
+            }
+          }
+        } catch {
+          signal.throwIfAborted();
+        }
+        turn.plan = 'fallback';
+      }
+      const question = resolveQuestion(original, memory);
       if (!question) {
         turn.field = 'referent';
         return { route: 'clarify' as const, tasks: [], intent: undefined };
       }
-      turn.question = question;
-      const tasks = requiredTasks(question);
-      if (tasks.length > maxTasks) {
-        turn.field = 'referent';
-        turn.clarification = '一次请比较不超过三项，可指定更小的范围。';
-        return { route: 'clarify' as const, tasks: [], intent: undefined };
-      }
-      turn.pending = { requests: [{ taskId: '', query: question }] };
-      return { route: 'search' as const, tasks, intent: turn.options.intentRouting ? classifyIntent(question) : undefined };
+      return prepareSearch(turn, question);
     })
     .addNode('search_knowledge', async (state, runtime) => {
       const turn = activeTurn(runtime.context);
@@ -228,7 +306,18 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
       turn.modelCalls++;
       options.onProgress?.('deciding', turn.modelCalls);
       const decision = await options.decide({ question, evidence: asEvidence(sources), canRewrite, searchBudget,
-        tasks: taskEvidence(state.tasks, sources, turn), queryEnhancement }, signal);
+        ...(turn.plan === 'search_knowledge' && question !== options.question.trim() ? { originalQuestion: options.question.trim() } : {}),
+        tasks: taskEvidence(state.tasks, sources, turn), queryEnhancement,
+        ...(turn.options.onAnswerDelta ? { onText: (text: string) => {
+          if (!turn.answerDeltaOpen) return;
+          turn.answerDeltaEmitted = true;
+          turn.answerDeltaQueue = turn.answerDeltaQueue.then(async () => {
+            if (!turn.answerDeltaOpen) return;
+            turn.answerDeltaOpen = await turn.options.onAnswerDelta!(text, sources, signal);
+          });
+        } } : {}),
+      }, signal);
+      await turn.answerDeltaQueue;
       signal.throwIfAborted();
       if (decision.action === 'clarify') {
         turn.field = decision.field ?? 'referent';
@@ -277,15 +366,26 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
         return { route: turn.searchFailed ? 'unavailable' as const : 'insufficient' as const };
       }
       turn.answer = { answer: draft.answer, citations: draft.citations };
+      if (turn.options.onAnswerDelta && runtime.writer && !turn.answerDeltaEmitted) {
+        for (const chunk of answerChunks(draft.answer)) runtime.writer(chunk);
+      }
       return { route: 'answered' as const };
     })
     .addNode('complete', (state, runtime) => {
       const turn = activeTurn(runtime.context);
       turn.signal.throwIfAborted();
-      return { memory: remember(turn.question, state.route === 'clarify' ? turn.field : undefined) };
+      const { options, plan, memory } = turn;
+      const awaiting = state.route === 'clarify' ? turn.field : undefined;
+      if (!plan || plan === 'fallback') return { memory: remember(turn.question, awaiting) };
+      const next = remember(options.question, awaiting);
+      if (memory?.topic !== next.topic) next.priorTopic = memory?.topic;
+      else if (memory.priorTopic) next.priorTopic = memory.priorTopic;
+      if (awaiting) next.clarification = turn.clarification ?? clarifications[awaiting];
+      return { memory: next };
     })
     .addEdge(START, 'prepare_turn')
-    .addConditionalEdges('prepare_turn', (state) => state.route === 'search' ? 'search_knowledge' : 'complete', ['search_knowledge', 'complete'])
+    .addConditionalEdges('prepare_turn', (state) => state.route === 'search' ? 'search_knowledge' : state.route === 'respond' ? END : 'complete',
+      ['search_knowledge', 'complete', END])
     .addConditionalEdges('search_knowledge', (state) => state.route === 'decide' ? 'decide' : END, ['decide', END])
     .addConditionalEdges('decide', (state) => {
       if (state.route === 'search') return 'search_knowledge';
@@ -300,7 +400,8 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
   return async function run(options: AgentOptions) {
     const signal = AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 45_000)]);
     const turn: Turn = { options, signal, question: options.question, pending: { requests: [] }, attempted: new Set(),
-      lookups: 0, searches: 0, modelCalls: 0, searchFailed: false, matchedSources: new Map() };
+      lookups: 0, searches: 0, modelCalls: 0, searchFailed: false, matchedSources: new Map(),
+      answerDeltaOpen: true, answerDeltaQueue: Promise.resolve(), answerDeltaEmitted: false };
     const thread = options.conversation;
     const turnId = randomUUID();
     const checkpoint = { configurable: thread ? { thread_id: thread.id, checkpoint_id: thread.checkpointId } : undefined };
@@ -315,8 +416,22 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
         if (snapshot.config.configurable?.checkpoint_id !== thread.checkpointId || snapshot.next.length || !snapshot.values.memory) {
           throw new Error('Committed conversation checkpoint is unavailable');
         }
+        turn.memory = snapshot.values.memory;
       }
-      ({ route: action, intent, tasks } = await graph.invoke({ turnId }, config));
+      if (options.onAnswerDelta) {
+        const stream = await graph.stream({ turnId }, { ...config, streamMode: ['custom', 'values'] });
+        let deliveryOpen = true;
+        for await (const [mode, value] of stream) {
+          if (mode === 'values' && value.turnId === turnId && value.route) {
+            ({ route: action, intent, tasks } = value);
+          } else if (mode === 'custom' && deliveryOpen && isAnswerDelta(value)) {
+            signal.throwIfAborted();
+            deliveryOpen = await options.onAnswerDelta(value.text, turn.result?.sources ?? [], signal);
+          }
+        }
+      } else {
+        ({ route: action, intent, tasks } = await graph.invoke({ turnId }, config));
+      }
       signal.throwIfAborted();
       if (action === 'unavailable') options.onFailure?.(new OperationalError('unavailable', 'Agent search unavailable'), signal);
       if (thread && (action === 'answered' || action === 'clarify')) {
@@ -341,7 +456,8 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
       .map(({ target }) => target) : [];
     return { action, intent, firstSearch: turn.firstSearch, sources, retrieval: turn.result?.retrieval,
       answer: action === 'answered' ? turn.answer : undefined, searches: turn.searches, modelCalls: turn.modelCalls,
-      checkpointId, missing, clarification: turn.clarification ?? (turn.field && clarifications[turn.field]) };
+      checkpointId, missing, clarification: turn.clarification ?? (turn.field && clarifications[turn.field]),
+      plan: turn.plan, directReply: action === 'respond' ? turn.directReply : undefined };
   };
 }
 

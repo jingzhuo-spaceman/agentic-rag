@@ -5,7 +5,8 @@ export type AnswerStage = typeof stages[number];
 type AnswerInput = { question: string; library?: string; strategy?: 'baseline' | 'agent'; conversationId?: string };
 type Progress = (stage: AnswerStage, attempt: number) => void;
 
-export async function requestAnswer(input: AnswerInput, signal: AbortSignal, onProgress: Progress): Promise<Answer> {
+export async function requestAnswer(input: AnswerInput, signal: AbortSignal, onProgress: Progress,
+  onAnswerDelta?: (text: string) => void): Promise<Answer> {
   const response = await fetch('/api/answers/stream', {
     method: 'POST', credentials: 'same-origin', signal,
     headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
@@ -36,8 +37,13 @@ export async function requestAnswer(input: AnswerInput, signal: AbortSignal, onP
   let requestId: string | undefined;
   for await (const { event, data } of readEvents(response.body, signal)) {
     signal.throwIfAborted();
-    if (event !== 'ready' && event !== 'progress' && event !== 'result' && event !== 'failed') continue;
+    if (event !== 'ready' && event !== 'progress' && event !== 'answer_delta' && event !== 'result' && event !== 'failed') continue;
     const payload = parseObject(data);
+    if (event === 'answer_delta') {
+      if (typeof payload.text !== 'string' || !payload.text) throw invalidEvent();
+      onAnswerDelta?.(payload.text);
+      continue;
+    }
     if (event === 'result') {
       if (!isAnswer(payload)) throw invalidEvent();
       return payload;
@@ -113,7 +119,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isAnswer(value: Record<string, unknown>): value is Answer {
   return (value.conversationId === undefined || (typeof value.conversationId === 'string' && value.conversationId.length > 0)) &&
     Array.isArray(value.sources) && (value.status === 'answered' || value.status === 'insufficient' ||
-    value.status === 'generation_unavailable' || value.status === 'clarification_required');
+    value.status === 'generation_unavailable' || value.status === 'clarification_required' || value.status === 'direct_reply');
 }
 
 function invalidEvent() { return new Error('问答进度响应格式无效。'); }

@@ -287,6 +287,20 @@ export class KnowledgeStore {
       WHERE v.id=$1 AND d.withdrawn=0 ORDER BY c.position`, [id])).rows;
   }
 
+  async countableDocuments(username: string, target: string, library: string | null) {
+    return (await this.db.query<{ id: string; title: string; library: string; versionId: string }>(`SELECT d.id,d.title,d.library,v.id "versionId"
+      FROM documents d JOIN versions v ON v.id=d.current_version_id JOIN access a ON a.library=d.library
+      WHERE a.username=$1 AND d.withdrawn=0 AND ($3::text IS NULL OR d.library=$3)
+        AND (d.title ILIKE '%' || $2 || '%' OR d.key ILIKE '%' || $2 || '%')
+      ORDER BY d.title,d.id`, [username, target, library])).rows;
+  }
+
+  async currentDocumentChunks(username: string, documentId: string) {
+    return (await this.db.query<Source>(`SELECT c.id,c.section,c.text,d.title,d.library FROM chunks c
+      JOIN documents d ON d.current_version_id=c.version_id JOIN access a ON a.library=d.library
+      WHERE a.username=$1 AND d.id=$2 AND d.withdrawn=0 ORDER BY c.position`, [username, documentId])).rows;
+  }
+
   async search(username: string, query: string, library: string | null, limit = 5) {
     const { match, terms, codes } = keywordQuery(query);
     if (!match) return [];

@@ -128,6 +128,14 @@ test('committed checkpoint drives a fresh lookup and does not contain evidence o
   } });
   assert.equal(followup.action, 'answered');
   assert.match(query.at(-1) ?? '', /E102/);
+  const format = '可以ppt展示吗？';
+  const continued = await run({ ...turn, question: format, conversation: committed, decide: async ({ question }) => {
+    assert.equal(question, `E102 v1 怎么恢复？\n${format}`);
+    return decide();
+  } });
+  assert.equal(continued.action, 'answered');
+  assert.equal((await run({ ...turn, question: format, decide, conversation: { id: 'new-thread' } })).action, 'clarify');
+  assert.equal(query.at(-1), `E102 v1 怎么恢复？\n${format}`);
   for await (const snapshot of saver.list({ configurable: { thread_id: conversation.id } })) {
     assert.doesNotMatch(JSON.stringify(snapshot.checkpoint), /source body|Fresh generated answer/);
   }

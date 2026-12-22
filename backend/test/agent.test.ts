@@ -14,6 +14,29 @@ const initial = () => ({
   decide: async () => ({ action: 'answer' as const, answer: 'Restart the index.', citations: ['1'] }),
 });
 
+test('LangGraph custom stream emits verified text only and keeps final state', async () => {
+  const options = initial();
+  const text = '检查索引状态。\n'.repeat(25) + '恢复完成。';
+  let chunks = '';
+  const result = await runAgent({
+    ...options,
+    decide: async () => ({ ...await options.decide(), answer: text }),
+    onAnswerDelta: async (delta, sources) => { assert.deepEqual(sources, [source]); chunks += delta; return true; },
+  });
+  assert.equal(chunks, text);
+  assert.equal(result.action, 'answered');
+  assert.equal(result.answer?.answer, text);
+
+  let emitted = false;
+  const unverified = await runAgent({
+    ...options,
+    decide: async () => ({ ...await options.decide(), citations: ['unknown'] }),
+    onAnswerDelta: async () => { emitted = true; return true; },
+  });
+  assert.equal(unverified.action, 'insufficient');
+  assert.equal(emitted, false);
+});
+
 test('agent searches once more for missing evidence and answers the original question', async () => {
   const options = initial();
   const searches: string[] = [];
