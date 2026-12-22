@@ -1,41 +1,83 @@
-# 小团队知识库
+# Agentic RAG
 
-## 目录结构
+一个面向团队知识库场景的开源 RAG 应用：支持多格式文档导入、版本化发布、权限控制、混合检索、带引用的问答，以及可选的 Agent 工作流。
 
-| 路径 | 职责 |
-|---|---|
-| `frontend/` | React 页面、登录与注册、问答界面 |
-| `backend/src/` | NestJS 后端，包含认证、文档、检索、问答、数据库、外部集成与任务运行 |
-| `backend/scripts/`、`backend/fixtures/` | 演示数据导入脚本与合成资料 |
-| `backend/test/`、`backend/tools/diagnostics/` | API 回归测试、单元测试及独立检索诊断 |
-| `eval/`、`docs/` | 检索与问答评测，以及项目决策记录 |
+项目的目标不是只演示一次向量搜索，而是提供一个可以继续扩展的知识库应用骨架，帮助你在真实业务语料上验证文档解析、检索、问答、权限和评测链路。
 
-## 本机启动
+> **项目状态：Alpha**
+>
+> 当前版本适合本地开发、小团队试用和 RAG 方案验证。生产部署前请完成身份系统、审计、对象存储、任务队列、备份恢复和企业级权限等建设，详见[生产化说明](#生产化边界)。
 
-所有命令从项目根目录运行。需要 Node.js 24 和 PostgreSQL。先创建应用数据库，并在 `.env` 中设置 `DATABASE_URL`（格式见 [环境变量示例](.env.example)）。连接账号需要在目标 schema 中建表的权限；后端首次启动时会初始化表。
+## 主要能力
+
+- **多格式文档**：Markdown、PDF、Word、PPT、Excel、HTML 和常见图片
+- **版本化知识管理**：上传、解析、预览、发布、下架、失败重试和版本冲突保护
+- **混合检索**：PostgreSQL 全文检索/BM25、向量检索、RRF 融合和可选 reranker
+- **Agent 问答**：查询改写、澄清、补充检索、比较问题处理和证据不足时拒答
+- **可靠引用**：答案只允许引用当前用户有权限访问的文档片段
+- **会话能力**：问答历史、连续追问、会话标题和权限变更后的访问检查
+- **可观测性**：请求 ID、结构化日志、Prometheus 指标、索引积压和模型失败统计
+- **评测工具**：检索 Recall/MRR、混合检索对照、rerank A/B、多格式和答案评测
+
+## 架构概览
+
+```text
+React + Vite
+      |
+      v
+NestJS API  ---- PostgreSQL
+      |              |
+      |              +-- 用户、权限、文档版本、chunks、会话
+      |
+      +-- 文档解析 worker ---- MinerU（本机或云端）
+      |
+      +-- 检索层 ------------ BM25 + Chroma 向量检索 + RRF/rerank
+      |
+      +-- 问答层 ------------ ModelAdapter + LangGraph Agent
+```
+
+核心代码位于 `backend/src/`，前端位于 `frontend/`，评测工具位于 `eval/`。
+
+## 快速开始
+
+### 环境要求
+
+- Node.js 24
+- PostgreSQL
+- 可选：Chroma，用于向量检索
+- 可选：OpenRouter API Key，用于 OpenRouter 模型和 embedding；或本机 Codex CLI，用于本地模型问答
+- 可选：本机 MinerU，用于 Office、PDF、HTML 和图片解析
+
+### 启动本地演示
 
 ```sh
+git clone <your-fork-or-repository-url>
+cd agentic-rag
 npm ci
+
+cp .env.example .env
+# 根据本机 PostgreSQL 修改 DATABASE_URL
+
 npm run seed:demo
 npm run build
 npm start
 ```
 
-打开 [本地知识库](http://127.0.0.1:8788)。`seed:demo` 创建演示账号并导入 10 份合成文档，适合首次启动。后续修改后可用 `npm run dev` 重新编译后端并启动。
+打开 <http://127.0.0.1:8788>。
 
-| 账号 | 演示密码 | 权限 |
-|---|---|---|
+`seed:demo` 会导入 10 份合成文档，并创建以下本地演示账号：
+
+| 账号 | 密码 | 权限 |
+| --- | --- | --- |
 | `member` | `local-member-p1` | 读取全员库 |
 | `engineer` | `local-engineer-p1` | 读取全员库和工程库 |
-| `admin` | `local-admin-p1` | 管理两个库 |
+| `admin` | `local-admin-p1` | 管理两个知识库 |
 
-管理员可邀请成员并发布、更新或下架文档。通过 `POST /api/manage/libraries/:library/access` 授权或撤销已有成员的读取权限，请求体为 `{"username":"engineer","enabled":false}`。现有会话在下一次请求时使用最新权限。
+这些账号只用于本地演示，请不要用于公开部署。
 
-已有 SQLite 数据时，先停止旧后端，再设置 `DATA_DIR` 指向原数据目录、`DATABASE_URL` 指向空的 PostgreSQL 数据库，执行 `npm run db:migrate:sqlite`，然后启动新后端。导入会保留账号、权限、会话、文档版本和向量索引进度，并重建关键词索引；不要先运行 `seed:demo`。旧 `p1.sqlite` 不会被修改，原始文件仍由同一目录下的 `originals/` 提供，Chroma 无需迁移。
+### 启用向量检索
 
-## 模型与文档解析
-
-默认使用 PostgreSQL 全文索引召回、BM25 排序，保留中文分词和故障码匹配。BM25 在查询时按用户有权访问、且符合所选知识库的现行文档分块统计词频和平均长度，无需数据库扩展或重建索引；大语料下应基准测试查询开销。配置 `OPENROUTER_API_KEY` 和 `EMBEDDING_MODEL`，并启动 `CHROMA_URL` 指向的本机 Chroma 后，服务会为现行文档建向量索引并使用混合检索。向量不可用时混合检索回退到关键词。
+不配置 embedding 时，项目仍可使用 PostgreSQL 关键词/BM25 检索。需要混合检索时，启动本机 Chroma 并在 `.env` 中配置 `OPENROUTER_API_KEY` 和 `EMBEDDING_MODEL`：
 
 ```sh
 python3 -m venv .venv
@@ -43,34 +85,82 @@ python3 -m venv .venv
 .venv/bin/chroma run --host 127.0.0.1 --port 8000 --path .data/chroma
 ```
 
-模型通过模块化适配器选择。`LLM_PROVIDER=codex` 使用本机 Codex CLI，`LLM_PROVIDER=openrouter` 使用 OpenRouter，`LLM_MODEL` 可快速切换模型；OpenRouter 复用 `OPENROUTER_API_KEY`。当前默认模型是 `nvidia/nemotron-3.5-super-vl:free`。后续供应商可实现 `ModelAdapter` 后注入运行时，不需要改问答流程。设置 `AGENT_ENABLED=1` 并重启后端可启用 Agent。Agent 先检索再判断：资料充分时直接回答；复杂问题按必答项调用 `search_knowledge` 补查，每项都须有有效引用。每轮最多 3 次模型调用、5 次实际检索（含首查和可选增强），默认总预算 45 秒，可用 `AGENT_TIMEOUT_MS` 调整。普通的单查询改写仍最多重检一次。配置项见 [环境变量示例](.env.example)。
+### 启用 Agent 问答
 
-Agent 会话、问答历史与 LangGraph checkpoint 默认写入 `DATABASE_URL` 对应的 PostgreSQL；可用 `AGENT_CHECKPOINT_DATABASE_URL` 单独指定连接。后端启动时初始化或升级相关表，连接账号须有建表及升级表的权限。已有会话保留记忆，但升级前未保存的问答无法回放。
+```dotenv
+LLM_PROVIDER=openrouter
+OPENROUTER_API_KEY=your-key
+LLM_MODEL=your-model
+AGENT_ENABLED=1
+```
 
-问答页可新建对话、打开历史并继续追问；侧栏优先显示最近使用的会话，AI 使用会话中的用户提问生成短标题，失败时保留临时标题。会话绑定账号和所选知识库，换库须开新会话；旧回答的相关原文若已不可访问，该回答不再显示。Agent 停用后仍可回看历史，基础问答保持单轮。追问会重新检索，不将旧回答或原文存入 checkpoint；资料不足的回答可以回看，但不推进记忆。取消、超时和失败不提交未完成的回合。
+如果只需要基础问答，可以不启用 Agent。更多开关见 [.env.example](.env.example)。
 
-设置 `AGENT_INTENT_ROUTING=1` 可为 Agent 开启两层路由：首次检索前识别精确查询、比较、语义解释或默认查询，在混合检索中按意图选择 BM25/向量权重和候选数；检索后仍由模型按证据决定回答、改写或拒答。改写重检沿用原意图，不增加模型调用。普通问答和 `/api/search` 不使用这套策略。向量检索不可用时不进行加权融合。`AGENT_RETRIEVAL_EVAL=1` 仅用于评测，详见 [评测说明](eval/README.md)。
+## 开发命令
 
-可选设置 `RERANK_MODEL=cohere/rerank-v3.5`，在混合检索中对 RRF 排名前 20 个有权访问的片段重排，再返回前 5 个。重排不改变故障码过滤；失败、超时（3 秒）、单路检索或向量降级时保留原排序。默认不开启；开启后会通过现有 OpenRouter API 密钥发送查询和候选标题、章节及正文，仅在允许外部处理这些内容时启用。`rag_rerank_total` 按结果计数，`rag_rerank_failures_total` 按回退原因计数。
+```sh
+npm run dev          # 编译后端并启动完整应用
+npm run build        # 构建后端和前端
+npm run typecheck    # 类型检查
+npm test             # 后端、API、检索和评测测试
+npm run seed:demo    # 初始化本地演示数据
+```
 
-设置 `AGENT_DYNAMIC_TOOLS=1` 并重启后端可试用对话动态分流。Agent 根据本轮问题、同一会话的业务主题与待澄清信息决定直接回应、先澄清或调用知识库检索；没有访问业务单据或联网的工具。直接回应不检索、不附引用、不改变业务会话记忆。入口决策最多用 20 秒并计入每轮 3 次模型调用和总超时；入口失败时，在请求和预算仍有效的情况下回退原有流程。检索权重设置与此开关独立。
+默认服务监听 `127.0.0.1:8788`。测试需要一个独立的 PostgreSQL 数据库，并通过 `TEST_POSTGRES_URL` 配置连接地址。
 
-设置 `AGENT_QUERY_ENHANCEMENT=1` 可在 Agent 的改写重检中试用 Step-Back 和 HyDE，不增加模型调用次数。Step-Back 补查相关通用规则；HyDE 仅在首轮向量检索未降级时使用，假设文档只用于向量检索，不作为证据。明确包含故障码或版本的查询仍只做改写。默认关闭此开关。
+## 检索与问答流程
 
-可直接上传 UTF-8 Markdown、PDF、Word（`.doc`、`.docx`）、PPT（`.ppt`、`.pptx`）、Excel（`.xls`、`.xlsx`）、静态 HTML（`.html`、`.htm`、`.shtml`）和常见图片（`.png`、`.jpg`、`.jpeg`、`.webp`、`.gif`、`.bmp`、`.tiff`、`.jp2`）。文件大小上限为 10 MB。
+1. 管理员上传文档，系统保留原始文件并创建待处理版本。
+2. 解析 worker 将文档统一转换为 Markdown，再按章节切分为 chunks。
+3. 当前已发布版本进入 PostgreSQL 全文索引和可选的 Chroma 向量索引。
+4. 查询按照用户权限和知识库范围执行关键词、向量或混合检索。
+5. Agent 根据证据决定直接回答、澄清、改写查询、补充检索或拒答。
+6. 输出经过引用和权限校验后返回，引用链接只暴露当前仍可访问的原文。
 
-Office 和 HTML 使用本机 MinerU 4.x 的 Flash 档位，图片使用 Basic OCR。解析输出统一转成 Markdown 后分块。默认执行 `~/.local/bin/mineru-kit`，可用 `MINERU_BIN` 指定路径。PDF 默认由本机 MinerU 的 Standard 档位解析。PDF 云端模式需要 `MINERU_PROVIDER=cloud`、`MINERU_TOKEN` 和 `unzip`，上传时须确认允许外部处理。已标记仅本机处理的 PDF 继续受本机处理限制。
+模型通过 `ModelAdapter` 接口接入，默认支持 OpenRouter 和 Codex CLI。你可以在不改问答流程的情况下替换模型供应商。
 
-## 流式问答与监控
+## 评测
 
-问答页使用 `POST /api/answers/stream`。Agent 先发送检索、判断和重检进度，再通过 LangGraph `custom` 流发送经权限检查的 `answer_delta` 正文片段；OpenRouter 适配器会把模型 SSE 增量直接转发到 LangGraph，最终 `result` 再确认答案、引用及会话保存结果。Codex 适配器没有增量事件时，会在图节点完成后使用校验后的正文回退分段发送。普通问答和澄清等非正文结果不发送片段。`POST /api/answers` 保留一次性 JSON 响应；两种接口都可传 `conversationId` 继续原会话，已保存的回合额外返回 `turnSequence`。`GET /api/conversations` 按 `cursor` 分页列出会话，`GET /api/conversations/:id` 按 `before` 分页加载更早回合。网络中途断开不会自动重发。排障时可用响应头 `X-Request-Id` 查找问答日志。
+项目包含可重复运行的检索和答案评测：
 
-设置 `METRICS_TOKEN` 后，可在本机用 Bearer 凭据抓取 `GET /metrics`。监控覆盖问答与首个进度事件延迟、模型失败、检索降级、文档解析和向量索引积压。抓取配置、告警规则和 Grafana 查询见[运维说明](docs/monitoring/README.md)。
+```sh
+node --test eval/*.test.mjs
+node eval/run.mjs --base http://127.0.0.1:8788 --suite all
+node eval/run.mjs --base http://127.0.0.1:8788 --suite acceptance --answers
+```
 
-## 验证与评测
+评测覆盖关键词、向量、混合检索、rerank A/B、权限过滤、无答案问题、多格式文档和 Agent 答案。当前 fixture 主要是合成语料，接入真实业务前应建立自己的黄金问题集和人工审核流程。完整说明见 [eval/README.md](eval/README.md)。
 
-`npm test` 运行后端和评测工具测试。请将 `TEST_POSTGRES_URL` 配置为独立测试库的连接 URL；测试账号需要创建 schema 的权限。`npm run typecheck` 检查前后端类型。
+## 生产化边界
 
-`npm run diagnostics:retrieval` 用固定向量验证本机 Chroma 和 PostgreSQL。用 `-- --verify-only` 复查已有索引，用 `-- --openrouter` 测试真实向量。`npm run diagnostics:serve` 在默认端口 `8787` 提供独立的合成资料诊断接口。
+当前实现有意保持简单，以下能力不应被视为已经完成：
 
-评测工具支持关键词、向量、混合检索、同候选 RRF／重排对照，以及基础问答与 Agent 对照。运行和判分细节见 [评测说明](eval/README.md)。
+- SSO/OIDC/SAML、LDAP/AD、SCIM、MFA 和组织/团队管理
+- 文档级 ACL、群组继承权限和完整管理员审计日志
+- 对象存储、独立消息队列、可水平扩展的解析/索引 worker
+- PostgreSQL、向量库和原始文件的备份恢复与灾难演练
+- Confluence、SharePoint、飞书、Notion、网盘、Git 等企业连接器
+- 文档负责人、审批流、有效期、复审提醒和知识血缘
+- API 限流、配额、密钥轮换、DLP、敏感信息识别和合规留存
+- 面向真实业务语料的质量门禁、SLA 和持续评测
+
+此外，默认服务只绑定本机回环地址，文件默认保存在本地 `DATA_DIR`，文档解析和向量同步由应用进程内的 worker 驱动。请在部署到共享网络或生产环境前完成安全审查和架构改造。
+
+## 数据与隐私
+
+启用云端 MinerU、OpenRouter embedding 或 reranker 时，相关文档内容或候选片段会发送给对应的外部服务。请先确认数据分类、出境要求、供应商协议和组织安全政策；对敏感资料优先使用本机解析和合规的模型部署方式。
+
+## 贡献
+
+欢迎提交 Issue、评测样例和 Pull Request。建议在提交前运行：
+
+```sh
+npm run typecheck
+npm test
+```
+
+新增检索策略、解析器或模型适配器时，请同时补充针对性测试和评测案例。
+
+## License
+
+当前仓库尚未包含 `LICENSE` 文件。公开发布前请根据项目维护者的意图补充明确的开源许可证。
