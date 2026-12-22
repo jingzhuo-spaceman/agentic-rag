@@ -3,6 +3,7 @@ import { BadRequestException, Body, ConflictException, Controller, Get, HttpCode
 import type { Response } from 'express';
 import type { Source } from '../database/knowledge-store.ts';
 import { asEvidence, type AnswerProgress } from '../answers/agent.ts';
+import { countArticles, countTarget } from '../answers/counting.ts';
 import { ConversationError, type ConversationSession } from '../answers/conversations.ts';
 import { openAnswerStream } from '../answers/answer-stream.ts';
 import type { RetrievalIntent } from '../retrieval/intent.ts';
@@ -57,7 +58,18 @@ class AnswersService {
       }
       const execute = async (session?: ConversationSession) => {
         if (response) stream = openAnswerStream(response, request.requestId, signal);
-        const { agent, sources, reason, checkpointId, ...draft } = await this.resolve(request, input, trace, progress, loggedIn, authorize, session);
+        const currentStream = stream;
+        const deliver = currentStream && (async (text: string, sources: readonly Source[], deliverySignal: AbortSignal) => {
+          const [active, allowed, libraries] = await Promise.all([
+            loggedIn(), permittedSources(sources), session && store.libraries(username),
+          ]);
+          if (!active || !sources.length || allowed.length !== sources.length ||
+              (libraries && !allowsScope(libraries.map(({ id }) => id), input.scope))) return false;
+          return currentStream.delta(text, deliverySignal);
+        });
+        const { agent, sources, reason, checkpointId, ...draft } = await this.resolve(
+          request, input, trace, progress, loggedIn, authorize, session, deliver,
+        );
         signal.throwIfAborted();
         const answerId = await store.recordAnswer(username);
         const [active, permitted, initial, libraries, validClarificationScope] = await Promise.all([
@@ -153,14 +165,27 @@ class AnswersService {
   }
 
   private async resolve(request: AuthRequest, input: AnswerInput, trace: AnswerTrace, progress: (event: AnswerProgress) => void,
-    loggedIn: () => Promise<boolean>, authorize: (source: Source) => Promise<boolean>, session?: ConversationSession) {
+    loggedIn: () => Promise<boolean>, authorize: (source: Source) => Promise<boolean>, session?: ConversationSession,
+    onAnswerDelta?: (text: string, sources: readonly Source[], signal: AbortSignal) => Promise<boolean>) {
     const { username, requestSignal: signal } = request;
     const { question, scope, strategy } = input;
     const { store, answerer, agentDecision, agentPlanner, agentIntentRouting, agentRetrievalEval, defaultMode } = this.runtime;
     const permittedSources = (sources: readonly Source[]) => store.sources(username, sources.map(({ id }) => id));
+    const countPhrase = countTarget(question);
+    const countResolution = countPhrase ? await (async () => {
+      const documents = await store.countableDocuments(username, countPhrase, scope);
+      if (documents.length !== 1) return { documents } as const;
+      const chunks = await store.currentDocumentChunks(username, documents[0].id);
+      return { documents, chunks, count: countArticles(chunks) } as const;
+    })() : undefined;
     let searchAttempt = 1;
     let decisionAttempt = 0;
     let agentFailure: FailureReason | undefined;
+    let answerDeltaQueue = Promise.resolve(true);
+    const queueAnswerDelta = (text: string, sources: readonly Source[], deltaSignal: AbortSignal) => {
+      answerDeltaQueue = answerDeltaQueue.then(async (open) => open ? onAnswerDelta?.(text, sources, deltaSignal) ?? true : false);
+      return answerDeltaQueue;
+    };
     const search = (query: string, searchSignal: AbortSignal, intent?: RetrievalIntent, vectorInput?: string) =>
       trace.measure('search', searchAttempt, searchSignal, async () => {
         const mode = vectorInput === undefined ? defaultMode : 'vector';
@@ -170,7 +195,7 @@ class AnswersService {
         trace.retrieval(mode, result.retrieval.mode, result.retrieval.degraded ? degradedReason ?? 'unavailable' : undefined);
         return result;
       });
-    const agent = strategy === 'agent' && agentDecision ? await trace.measure('agent', 1, signal, () => this.runtime.agentRun({
+    const agent = !countResolution?.documents.length && strategy === 'agent' && agentDecision ? await trace.measure('agent', 1, signal, () => this.runtime.agentRun({
       question, search, signal, queryEnhancement: this.runtime.queryEnhancement,
       ...(session ? { conversation: { id: session.id, checkpointId: session.checkpointId } } : {}),
       plan: agentPlanner && ((input, modelSignal = signal) => trace.measure('model_plan', 1, modelSignal,
@@ -184,6 +209,7 @@ class AnswersService {
         if (stage === 'searching' || stage === 'requerying') searchAttempt = attempt;
         progress({ stage, attempt });
       },
+      onAnswerDelta,
       onFailure: (error, agentSignal) => { agentFailure = failureReason(error, agentSignal); },
     }), () => agentFailure) : undefined;
     if (agent?.plan) trace.plan(agent.plan);
@@ -206,6 +232,22 @@ class AnswersService {
       const permitted = await permittedSources(sources);
       return permitted.length ? respond('generation_unavailable', permitted, undefined, undefined, reason) : missing([], reason);
     };
+    if (countResolution?.documents.length && countResolution.documents.length > 1) {
+      const choices = countResolution.documents.map(({ title, library }) => `《${title}》[${library}]`).join('、');
+      return respond('clarification_required', [], `找到多份可能的文档：${choices}。请指定要统计的文档或知识库。`, []);
+    }
+    if (countResolution?.documents.length === 1) {
+      const { documents: [document], chunks, count } = countResolution;
+      const visible = (chunks ?? []).slice(0, 5);
+      if (!count?.complete) {
+        return missing(visible, 'invalid_output');
+      }
+      const first = chunks?.find((chunk) => chunk.text.match(/^\s*第\s*/u));
+      const last = chunks?.findLast((chunk) => chunk.text.match(/^\s*第\s*/u));
+      const evidence = [first, last].filter((chunk, index, all): chunk is Source => Boolean(chunk) && all.indexOf(chunk) === index);
+      const citations = evidence.map((source, index) => ({ number: String(index + 1), url: sourceUrl(source.id) }));
+      return respond('answered', evidence, `《${document.title}》当前版本共 ${count.numbers.length} 条。`, citations);
+    }
     if (agent && sources.length !== result.sources.length) return missing([], 'forbidden');
     if (agent?.action === 'respond') return respond('direct_reply', [], agent.directReply, []);
     if (agent?.action === 'clarify') {
@@ -220,7 +262,8 @@ class AnswersService {
     try {
       if (!agent && answerer) progress({ stage: 'generating', attempt: 1 });
       const response = agent ? agent.answer : answerer && await trace.measure('model_generate', 1, signal, async () => {
-        const answer = await answerer(question, evidence, signal);
+        const answer = await answerer(question, evidence, signal, (text) => { void queueAnswerDelta(text, sources, signal); });
+        await answerDeltaQueue;
         if (answer.citations.some((number) => !evidence.some(({ id }) => id === number))) {
           throw new OperationalError('invalid_output', 'Invalid citation');
         }

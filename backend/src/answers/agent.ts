@@ -37,6 +37,7 @@ type AgentOptions = {
   queryEnhancement?: boolean;
   conversation?: { id: string; checkpointId?: string };
   onProgress?: (stage: 'searching' | 'deciding' | 'requerying', attempt: number) => void;
+  onAnswerDelta?: (text: string, sources: readonly Source[], signal: AbortSignal) => Promise<boolean>;
   onFailure?: (error: unknown, signal: AbortSignal) => void;
 };
 
@@ -48,6 +49,7 @@ type Turn = {
   result?: Retrieval; firstSearch?: Retrieval; draft?: Extract<Decision, { action: 'answer' }>;
   answer?: Answer; field?: ClarificationField; clarification?: string;
   memory?: ConversationMemory; plan?: PlanOutcome; directReply?: string;
+  answerDeltaOpen: boolean; answerDeltaQueue: Promise<void>; answerDeltaEmitted: boolean;
 };
 
 const State = Annotation.Root({
@@ -55,6 +57,20 @@ const State = Annotation.Root({
   route: Annotation<Route>(), tasks: Annotation<Task[]>(), intent: Annotation<RetrievalIntent | undefined>(),
 });
 const Context = Annotation.Root({ turn: Annotation<Turn>() });
+
+function* answerChunks(answer: string) {
+  const characters = Array.from(answer);
+  // Bound the number of events and never split a Unicode code point.
+  const width = Math.max(80, Math.ceil(characters.length / 32));
+  for (let start = 0; start < characters.length; start += width) {
+    yield { type: 'answer_delta' as const, text: characters.slice(start, start + width).join('') };
+  }
+}
+
+function isAnswerDelta(value: unknown): value is { type: 'answer_delta'; text: string } {
+  return typeof value === 'object' && value !== null && 'type' in value && value.type === 'answer_delta' &&
+    'text' in value && typeof value.text === 'string';
+}
 
 function activeTurn(context?: typeof Context.State) {
   if (!context?.turn) throw new Error('Agent turn context is missing');
@@ -291,7 +307,17 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
       options.onProgress?.('deciding', turn.modelCalls);
       const decision = await options.decide({ question, evidence: asEvidence(sources), canRewrite, searchBudget,
         ...(turn.plan === 'search_knowledge' && question !== options.question.trim() ? { originalQuestion: options.question.trim() } : {}),
-        tasks: taskEvidence(state.tasks, sources, turn), queryEnhancement }, signal);
+        tasks: taskEvidence(state.tasks, sources, turn), queryEnhancement,
+        ...(turn.options.onAnswerDelta ? { onText: (text: string) => {
+          if (!turn.answerDeltaOpen) return;
+          turn.answerDeltaEmitted = true;
+          turn.answerDeltaQueue = turn.answerDeltaQueue.then(async () => {
+            if (!turn.answerDeltaOpen) return;
+            turn.answerDeltaOpen = await turn.options.onAnswerDelta!(text, sources, signal);
+          });
+        } } : {}),
+      }, signal);
+      await turn.answerDeltaQueue;
       signal.throwIfAborted();
       if (decision.action === 'clarify') {
         turn.field = decision.field ?? 'referent';
@@ -340,6 +366,9 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
         return { route: turn.searchFailed ? 'unavailable' as const : 'insufficient' as const };
       }
       turn.answer = { answer: draft.answer, citations: draft.citations };
+      if (turn.options.onAnswerDelta && runtime.writer && !turn.answerDeltaEmitted) {
+        for (const chunk of answerChunks(draft.answer)) runtime.writer(chunk);
+      }
       return { route: 'answered' as const };
     })
     .addNode('complete', (state, runtime) => {
@@ -371,7 +400,8 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
   return async function run(options: AgentOptions) {
     const signal = AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 45_000)]);
     const turn: Turn = { options, signal, question: options.question, pending: { requests: [] }, attempted: new Set(),
-      lookups: 0, searches: 0, modelCalls: 0, searchFailed: false, matchedSources: new Map() };
+      lookups: 0, searches: 0, modelCalls: 0, searchFailed: false, matchedSources: new Map(),
+      answerDeltaOpen: true, answerDeltaQueue: Promise.resolve(), answerDeltaEmitted: false };
     const thread = options.conversation;
     const turnId = randomUUID();
     const checkpoint = { configurable: thread ? { thread_id: thread.id, checkpoint_id: thread.checkpointId } : undefined };
@@ -388,7 +418,20 @@ export function createAgent(checkpointer?: BaseCheckpointSaver) {
         }
         turn.memory = snapshot.values.memory;
       }
-      ({ route: action, intent, tasks } = await graph.invoke({ turnId }, config));
+      if (options.onAnswerDelta) {
+        const stream = await graph.stream({ turnId }, { ...config, streamMode: ['custom', 'values'] });
+        let deliveryOpen = true;
+        for await (const [mode, value] of stream) {
+          if (mode === 'values' && value.turnId === turnId && value.route) {
+            ({ route: action, intent, tasks } = value);
+          } else if (mode === 'custom' && deliveryOpen && isAnswerDelta(value)) {
+            signal.throwIfAborted();
+            deliveryOpen = await options.onAnswerDelta(value.text, turn.result?.sources ?? [], signal);
+          }
+        }
+      } else {
+        ({ route: action, intent, tasks } = await graph.invoke({ turnId }, config));
+      }
       signal.throwIfAborted();
       if (action === 'unavailable') options.onFailure?.(new OperationalError('unavailable', 'Agent search unavailable'), signal);
       if (thread && (action === 'answered' || action === 'clarify')) {

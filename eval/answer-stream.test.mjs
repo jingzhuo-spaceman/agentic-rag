@@ -68,6 +68,25 @@ test('accepts a direct reply after deciding progress', async (t) => {
   assert.deepEqual(progress, [['deciding', 1]]);
 });
 
+test('delivers answer text while the result frame is still pending', async (t) => {
+  let stream;
+  const body = new ReadableStream({ start(controller) { stream = controller; } });
+  t.mock.method(globalThis, 'fetch', async () => sse(body));
+  const first = Promise.withResolvers();
+  let preview = '';
+  const result = requestAnswer(input, new AbortController().signal, () => {}, (delta) => {
+    preview += delta;
+    first.resolve();
+  });
+  stream.enqueue(encoder.encode(ready + frame('answer_delta', { text: '处理方法' })));
+  await first.promise;
+  assert.equal(preview, '处理方法');
+  stream.enqueue(encoder.encode(frame('answer_delta', { text: '见原文。[1]' }) + frame('result', answer)));
+  stream.close();
+  assert.deepEqual(await result, answer);
+  assert.equal(preview, answer.answer);
+});
+
 test('accepts a direct reply from the JSON fallback', async (t) => {
   const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === '/api/answers/stream'
     ? Response.json({ error: '未找到页面或接口' }, { status: 404 })

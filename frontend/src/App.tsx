@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
-import { ChevronRight, FileText, Library, LoaderCircle, LogOut, MessageCircle, Search, X } from 'lucide-react';
+import { Selector } from '@astryxdesign/core/Selector';
+import { ChevronRight, FileText, Library, LoaderCircle, LogOut, MessageCircle, Search, Sparkles, X } from 'lucide-react';
 import { documentFormats } from '../../backend/src/documents/formats.ts';
 import { Registration } from './Account.js';
 import { AnswerWorkflow, clearAnswerConversation } from './AnswerWorkflow.js';
@@ -34,6 +35,7 @@ export function App({ appearance }: { appearance: ReactNode }) {
   const [loadingDocs, setLoadingDocs] = useState(false);
   const [activeAction, setActiveAction] = useState('');
   const [detail, setDetail] = useState<{ title: string; sources: Source[] } | null>(null);
+  const [previewIndex, setPreviewIndex] = useState(0);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadLibrary, setUploadLibrary] = useState('');
@@ -42,6 +44,7 @@ export function App({ appearance }: { appearance: ReactNode }) {
   const [file, setFile] = useState<File | null>(null);
   const [allowExternal, setAllowExternal] = useState(false);
   const adminLibraries = user?.libraries.filter((item) => item.role === 'admin') ?? [];
+  const uploadLibraryOptions = adminLibraries.map((item) => ({ value: item.id, label: item.name }));
 
   useEffect(() => { request<User>('/api/me').then(setUser).catch(() => setUser(null)).finally(() => setInitializing(false)); }, []);
   const loadDocuments = useCallback(async () => {
@@ -72,7 +75,12 @@ export function App({ appearance }: { appearance: ReactNode }) {
   }
   async function preview(version: Version, documentTitle: string) {
     setActiveAction(version.id); setNotice(null);
-    try { const result = await request<{ sources: Source[] }>(`/api/manage/versions/${encodeURIComponent(version.id)}/preview`); setDetail({ title: documentTitle, sources: result.sources }); }
+    try {
+      const result = await request<{ sources: Source[] }>(`/api/manage/versions/${encodeURIComponent(version.id)}/preview`);
+      const sources = result.sources.map((source) => ({ ...source, text: source.text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/^(正文\s*){2,}/, '正文\n').trim() }));
+      setPreviewIndex(0);
+      setDetail({ title: documentTitle, sources });
+    }
     catch (error) { setNotice({ kind: 'error', text: errorText(error) }); }
     finally { setActiveAction(''); }
   }
@@ -98,7 +106,7 @@ export function App({ appearance }: { appearance: ReactNode }) {
   if (!user) return <main className="login-shell">
     <header className="login-tools">{appearance}</header>
     <section className="login-panel" aria-label="知识库账号">
-      <header className="login-brand"><i className="brand-icon"><Library size={21} /></i><strong>团队知识库</strong></header>
+      <header className="login-brand"><i className="brand-icon"><Sparkles size={21} /></i><strong>团队知识库</strong></header>
       {registering ? <Registration onBack={() => setRegistering(false)} onComplete={(name) => {
         setUsername(name);
         setRegistering(false);
@@ -120,7 +128,7 @@ export function App({ appearance }: { appearance: ReactNode }) {
     <a className="skip-link" href="#main-content">跳到主内容</a>
     <aside className="sidebar">
       <header className="brand">
-        <i className="brand-icon" aria-hidden="true"><Library size={20} /></i>
+        <i className="brand-icon" aria-hidden="true"><Sparkles size={20} /></i>
         <strong>团队知识库<small>工作空间</small></strong>
       </header>
       <nav aria-label="工作空间">
@@ -147,7 +155,7 @@ export function App({ appearance }: { appearance: ReactNode }) {
       </header>
       <section className={'content ' + (view === 'answer' ? 'content-answer' : '')}>
         {notice && <section className={'notice ' + notice.kind} role="alert"><p>{notice.text}</p><button className="icon-button" aria-label="关闭提示" title="关闭提示" onClick={() => setNotice(null)}><X size={16} /></button></section>}
-        <section hidden={view !== 'answer'}><AnswerWorkflow user={user} historyHost={historyHost} /></section>
+        <section className="answer-view" hidden={view !== 'answer'}><AnswerWorkflow user={user} historyHost={historyHost} /></section>
         <section hidden={view !== 'search'}><SearchWorkspace key={user.username} user={user} /></section>
         {adminLibraries.length > 0 && <section hidden={view !== 'documents'}>
           <DocumentWorkspace documents={documents} libraries={adminLibraries} loading={loadingDocs} activeAction={activeAction}
@@ -160,7 +168,13 @@ export function App({ appearance }: { appearance: ReactNode }) {
     {uploadOpen && <Dialog isOpen onOpenChange={(open) => { if (!busy) setUploadOpen(open); }} purpose={busy ? 'required' : 'form'} width="34rem">
       <DialogHeader title="上传文档" onOpenChange={busy ? undefined : setUploadOpen} />
       <form onSubmit={upload} className="form-stack dialog-form">
-        <label>知识库<select required value={uploadLibrary} onChange={(event) => setUploadLibrary(event.target.value)}>{adminLibraries.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+        <Selector
+          label="知识库"
+          isRequired
+          value={uploadLibrary}
+          options={uploadLibraryOptions}
+          onChange={(value) => setUploadLibrary(value ?? '')}
+        />
         <label>文件<input required type="file" accept={uploadAccept} onChange={(event) => setFile(event.target.files?.[0] ?? null)} /></label>
         <label>文档标题<input value={title} maxLength={120} onChange={(event) => setTitle(event.target.value)} placeholder="留空使用文件名" /></label>
         <label>文档标识<input value={key} maxLength={64} onChange={(event) => setKey(event.target.value)} placeholder="留空自动生成，更新时填写原标识" /></label>
@@ -172,10 +186,13 @@ export function App({ appearance }: { appearance: ReactNode }) {
         </footer>
       </form>
     </Dialog>}
-    {detail && <Dialog isOpen onOpenChange={(open) => { if (!open) setDetail(null); }} width="46rem">
-      <DialogHeader title={detail.title} onOpenChange={() => setDetail(null)} hasDivider />
-      <section className="detail-body" aria-label="文档原文">{detail.sources.length
-        ? detail.sources.map((source, index) => <section className="source-section" key={source.id + '-' + index}><h3>{source.section || source.title}</h3><p>{source.text}</p></section>)
+    {detail && <Dialog isOpen onOpenChange={(open) => { if (!open) setDetail(null); }} width="min(56rem, calc(100vw - 2rem))" maxHeight="90dvh" className="document-preview-dialog">
+      <DialogHeader title={detail.title} subtitle={`${detail.sources.length} 个原文片段 · 原文阅读`} onOpenChange={() => setDetail(null)} hasDivider />
+      <section className="preview-layout" aria-label="文档原文">{detail.sources.length
+        ? <>
+          <nav className="source-index" aria-label="原文片段目录"><strong>片段目录</strong>{detail.sources.map((source, index) => <a key={source.id + '-index-' + index} href={`#preview-${index + 1}`} onClick={() => setPreviewIndex(index)}>{index + 1}. {source.section || '正文'}</a>)}</nav>
+          <section className="detail-body">{detail.sources.map((source, index) => <section className="source-section" id={`preview-${index + 1}`} key={source.id + '-' + index} data-active={previewIndex === index}><h3><span>{source.section || '正文'}</span><small>片段 {index + 1} / {detail.sources.length}</small></h3><p>{source.text}</p></section>)}</section>
+        </>
         : <p className="empty">暂无可预览内容</p>}
       </section>
     </Dialog>}

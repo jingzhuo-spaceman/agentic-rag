@@ -5,11 +5,13 @@ import { resolve } from 'node:path';
 import { createAgent, runAgent } from '../answers/agent.ts';
 import { postgresConversations, type ConversationStore } from '../answers/conversations.ts';
 import { codexAgentDecision, codexAnswer, codexConversationTitle, codexPlanTurn } from '../integrations/models.ts';
+import { createModelAdapter, type ModelAdapter } from '../integrations/model-adapter.ts';
+import { openRouterReranker, type Reranker } from '../integrations/reranker.ts';
 import { parseLocalMineru } from '../integrations/mineru-local.ts';
 import { KnowledgeStore } from '../database/knowledge-store.ts';
 import { createWorker } from '../documents/ingestion-worker.ts';
-import type { RetrievalIntent } from '../retrieval/intent.ts';
-import { retrieve } from '../retrieval/retrieve.ts';
+import { classifyIntent, type RetrievalIntent } from '../retrieval/intent.ts';
+import { compareReranking, retrieve } from '../retrieval/retrieve.ts';
 import type { RetrievalMode, VectorSearch } from '../retrieval/retrieve.ts';
 import { createVectorIndex } from '../retrieval/vector-index.ts';
 import { Observability } from './observability.ts';
@@ -42,11 +44,13 @@ export type RuntimeOptions = {
   agentIntentRouting?: boolean;
   agentRetrievalEval?: boolean;
   vectors?: VectorSearch;
+  reranker?: Reranker;
   dataDir?: string;
   externalServices?: boolean;
   observability?: Observability;
   metricsToken?: string;
   conversations?: ConversationStore;
+  modelAdapter?: ModelAdapter;
 };
 const optionsToken = Symbol('RUNTIME_OPTIONS');
 
@@ -60,6 +64,7 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
   readonly queryEnhancement: boolean;
   readonly agentIntentRouting: boolean;
   readonly agentRetrievalEval: boolean;
+  private readonly reranker?: Reranker;
   vectors?: VectorSearch;
   defaultMode: RetrievalMode = 'keyword';
   readonly observability: Observability;
@@ -84,20 +89,30 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
     const pdfMode = options.pdfMode ?? env.MINERU_PROVIDER ?? 'local';
     const provider = env.LLM_PROVIDER ?? 'off';
     if (pdfMode !== 'local' && pdfMode !== 'cloud') throw new Error('Use MINERU_PROVIDER=local or cloud');
-    if (provider !== 'codex' && provider !== 'off') throw new Error('Use LLM_PROVIDER=codex or off');
+    if (provider !== 'codex' && provider !== 'openrouter' && provider !== 'off') {
+      throw new Error('Use LLM_PROVIDER=codex, openrouter or off');
+    }
+    const model = env.LLM_MODEL ?? (provider === 'openrouter' ? 'nvidia/nemotron-3.5-super-vl:free' : 'codex');
     const agentTimeoutMs = Number(env.AGENT_TIMEOUT_MS || 45_000);
     if (!Number.isSafeInteger(agentTimeoutMs) || agentTimeoutMs < 1000 || agentTimeoutMs > 180_000) {
       throw new Error('AGENT_TIMEOUT_MS must be an integer between 1000 and 180000');
     }
     this.pdfMode = pdfMode;
-    this.answerer = options.answerer ?? (provider === 'codex' ? codexAnswer : undefined);
-    this.agentDecision = options.agentDecision ?? (provider === 'codex' && env.AGENT_ENABLED === '1' ? codexAgentDecision : undefined);
-    this.agentPlanner = options.agentPlanner ?? (this.agentDecision && provider === 'codex' && env.AGENT_DYNAMIC_TOOLS === '1'
-      ? codexPlanTurn : undefined);
-    this.conversationTitle = options.conversationTitle ?? (provider === 'codex' ? codexConversationTitle : undefined);
+    const adapter = options.modelAdapter ?? createModelAdapter({ provider, model, apiKey: env.OPENROUTER_API_KEY });
+    this.answerer = options.answerer ?? adapter?.answer;
+    this.agentDecision = options.agentDecision ?? (adapter && env.AGENT_ENABLED === '1' ? adapter.agentDecision : undefined);
+    this.agentPlanner = options.agentPlanner ?? (this.agentDecision && env.AGENT_DYNAMIC_TOOLS === '1'
+      ? adapter?.agentPlanner : undefined);
+    this.conversationTitle = options.conversationTitle ?? adapter?.conversationTitle;
     this.queryEnhancement = options.queryEnhancement ?? (env.AGENT_QUERY_ENHANCEMENT === '1');
     this.agentIntentRouting = options.agentIntentRouting ?? env.AGENT_INTENT_ROUTING === '1';
     this.agentRetrievalEval = options.agentRetrievalEval ?? env.AGENT_RETRIEVAL_EVAL === '1';
+    const rerankModel = env.RERANK_MODEL?.trim();
+    if (rerankModel && !env.OPENROUTER_API_KEY && !options.reranker) {
+      throw new Error('RERANK_MODEL requires OPENROUTER_API_KEY');
+    }
+    this.reranker = options.reranker ?? (rerankModel && env.OPENROUTER_API_KEY
+      ? openRouterReranker({ model: rerankModel, apiKey: env.OPENROUTER_API_KEY }) : undefined);
     this.observability = options.observability ?? new Observability(options.externalServices
       ? (entry) => console.info(JSON.stringify(entry)) : undefined);
     this.metricsToken = (options.metricsToken ?? env.METRICS_TOKEN) || undefined;
@@ -194,7 +209,14 @@ export class Runtime implements OnModuleInit, OnModuleDestroy, OnApplicationShut
 
   search(username: string, query: string, library: string | null, signal: AbortSignal,
     mode = this.defaultMode, intent?: RetrievalIntent, vectorInput?: string, onDegraded?: (error: unknown) => void) {
-    return retrieve(this.store, { username, query, library, mode, signal, intent, vectorInput, onDegraded }, this.vectors);
+    return retrieve(this.store, { username, query, library, mode, signal, intent, vectorInput, onDegraded,
+      onRerank: (status, reason) => this.observability.rerank(status, reason) }, this.vectors, this.reranker);
+  }
+
+  compareReranking(username: string, query: string, library: string | null, signal: AbortSignal) {
+    if (!this.reranker) throw new Error('Rerank comparison requires RERANK_MODEL');
+    const intent = classifyIntent(query);
+    return compareReranking(this.store, { username, query, library, signal, intent, mode: 'hybrid' }, this.vectors, this.reranker);
   }
 
   onModuleDestroy() {

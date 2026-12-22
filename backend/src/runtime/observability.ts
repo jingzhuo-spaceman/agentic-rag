@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import type { RetrievalMode } from '../retrieval/retrieve.ts';
+import type { RerankStatus, RetrievalMode } from '../retrieval/retrieve.ts';
 import type { PlanOutcome } from '../answers/agent.ts';
 
 export type AnswerStrategy = 'baseline' | 'agent';
@@ -96,6 +96,8 @@ export class Observability {
   private readonly stageDuration = new Series('rag_answer_stage_duration_seconds', 'histogram');
   private readonly stageErrors = new Series('rag_answer_stage_errors_total', 'counter');
   private readonly retrievals = new Series('rag_retrieval_total', 'counter');
+  private readonly reranks = new Series('rag_rerank_total', 'counter');
+  private readonly rerankFailures = new Series('rag_rerank_failures_total', 'counter');
   private readonly indexEnabled = new Series('rag_index_enabled', 'gauge');
   private readonly indexBatches = new Series('rag_index_batches_total', 'counter');
   private readonly indexDuration = new Series('rag_index_batch_duration_seconds', 'histogram');
@@ -160,6 +162,11 @@ export class Observability {
     };
   }
 
+  rerank(outcome: RerankStatus, reason?: FailureReason) {
+    this.reranks.add({ outcome });
+    if (outcome === 'fallback' && reason) this.rerankFailures.add({ reason });
+  }
+
   index(worker: Worker, enabled: boolean) { this.indexEnabled.set({ worker }, Number(enabled)); }
 
   batch(worker: Worker, data: { batchRunId: string; outcome: 'succeeded' | 'failed' | 'pending' | 'cancelled';
@@ -181,7 +188,7 @@ export class Observability {
 
   render() {
     return [this.answerRequests, this.answerInFlight, this.answerDuration, this.firstProgress, this.stageDuration,
-      this.stageErrors, this.retrievals, this.indexEnabled, this.indexBatches, this.indexDuration,
+      this.stageErrors, this.retrievals, this.reranks, this.rerankFailures, this.indexEnabled, this.indexBatches, this.indexDuration,
       this.indexItems, this.indexPending, this.indexOldest, this.indexLastOk]
       .flatMap((series) => [...series.render()]).join('\n') + '\n';
   }

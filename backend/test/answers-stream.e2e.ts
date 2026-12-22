@@ -120,6 +120,7 @@ test('SSE sends agent progress before the model finishes and preserves JSON answ
   const entered = Promise.withResolvers<string>();
   const release = Promise.withResolvers<void>();
   const logs: Record<string, unknown>[] = [];
+  const longAnswer = `${modelAnswer.answer}\n${'请按原文操作。'.repeat(20)}`;
   const metricsToken = 'test-metrics-token';
   const app = await fixture(t, {
     metricsToken,
@@ -127,7 +128,7 @@ test('SSE sends agent progress before the model finishes and preserves JSON answ
     agentDecision: async ({ evidence }) => {
       entered.resolve(evidence.map(({ text }) => text).join('\n'));
       await release.promise;
-      return { action: 'answer', ...modelAnswer };
+      return { action: 'answer', ...modelAnswer, answer: longAnswer };
     },
   });
   const admin = await app.login('admin');
@@ -142,10 +143,21 @@ test('SSE sends agent progress before the model finishes and preserves JSON answ
   } finally {
     release.resolve();
   }
-  const { answerId, ...answer } = await stream.next('result');
+  const chunks = [];
+  let item = await stream.frames.next();
+  while (!item.done && item.value.event === 'answer_delta') {
+    assert.equal(typeof item.value.data.text, 'string');
+    chunks.push(item.value.data.text);
+    item = await stream.frames.next();
+  }
+  assert.ok(chunks.length > 1);
+  assert.equal(chunks.join(''), longAnswer);
+  assert.ok(!item.done);
+  assert.equal(item.value.event, 'result');
+  const { answerId, ...answer } = item.value.data;
   assert.equal((await stream.frames.next()).done, true, 'result must be the last event');
   assert.equal(answer.status, 'answered');
-  assert.equal(answer.answer, modelAnswer.answer);
+  assert.equal(answer.answer, longAnswer);
   assert.ok(typeof answerId === 'string' && answerId);
   const sources = answer.sources as { url: string }[];
   assert.equal(sources.length, 1);
@@ -252,9 +264,9 @@ for (const change of ['withdrawal', 'logout'] as const) {
     const entered = Promise.withResolvers<string>();
     const release = Promise.withResolvers<typeof modelAnswer>();
     const app = await fixture(t, {
-      answerer: async (_question, evidence) => {
+      agentDecision: async ({ evidence }) => {
         entered.resolve(evidence.map(({ text }) => text).join('\n'));
-        return release.promise;
+        return { action: 'answer', ...await release.promise };
       },
     });
     const admin = await app.login('admin');
@@ -262,9 +274,9 @@ for (const change of ['withdrawal', 'logout'] as const) {
     const documentId = await app.publish(admin);
     let stream: Awaited<ReturnType<typeof openStream>>;
     try {
-      stream = await openStream(await app.post('/api/answers/stream', { question, strategy: 'baseline' }, engineer));
+      stream = await openStream(await app.post('/api/answers/stream', { question, strategy: 'agent' }, engineer));
       assert.deepEqual(await stream.next('progress'), { stage: 'searching', attempt: 1 });
-      assert.deepEqual(await stream.next('progress'), { stage: 'generating', attempt: 1 });
+      assert.deepEqual(await stream.next('progress'), { stage: 'deciding', attempt: 1 });
       assert.ok((await entered.promise).includes(privateText));
       const changed = change === 'withdrawal'
         ? await app.request(`/api/manage/documents/${documentId}/withdraw`, admin, { method: 'POST' })
